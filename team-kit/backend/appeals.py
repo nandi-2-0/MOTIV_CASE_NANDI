@@ -13,18 +13,22 @@ import json
 import os
 import secrets
 import threading
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from hashlib import blake2b
 from time import time
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from fastapi import FastAPI, HTTPException, Request
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.concurrency import run_in_threadpool
 
 from .orm import AppealRow
+from .security import contains_secret
 
 
 OPEN_WINDOW_SEC = 30 * 60
@@ -198,9 +202,30 @@ class AppealStore:
                 pool_pre_ping=True,
                 pool_size=5,
                 max_overflow=10,
+                pool_timeout=5,
+                hide_parameters=True,
+                connect_args={"connect_timeout": 5, "options": "-c statement_timeout=5000"},
             )
         self._Session = sessionmaker(bind=self.engine, autoflush=False, autocommit=False, expire_on_commit=False)
-        self._lock = threading.RLock()
+        self._locks_guard = threading.Lock()
+        self._writers = {}
+
+    @contextmanager
+    def _subscriber_writer(self, msisdn):
+        # Удаляем свободные замки; разные абоненты не ждут друг друга.
+        with self._locks_guard:
+            lock, users = self._writers.get(msisdn, (threading.Lock(), 0))
+            self._writers[msisdn] = lock, users + 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._locks_guard:
+                _, users = self._writers[msisdn]
+                if users == 1:
+                    del self._writers[msisdn]
+                else:
+                    self._writers[msisdn] = lock, users - 1
 
     @classmethod
     def from_env(cls) -> "AppealStore":
@@ -218,22 +243,31 @@ class AppealStore:
         trace: dict | None = None,
         ticket_id: str | None = None,
     ) -> Appeal | None:
+        trace = trace or {}
+        if trace.get("decision") == "blocked" or "blocked" in (trace.get("outcomes") or []):
+            return None
         msisdn = str(msisdn or "").strip()
         user_text = str(user_text or "").strip()
         if not msisdn or not user_text:
             return None
 
         replies = events_to_messages(events)
+        if contains_secret(user_text) or any(contains_secret(reply.text) for reply in replies):
+            return None
         stamp = _now_iso()
         now = time()
-        trace = trace or {}
         decision = trace.get("decision")
         intents = list(trace.get("intents") or [])
         calls = [dict(c) for c in (trace.get("calls") or []) if isinstance(c, dict)]
         handed = decision == "handoff" or any(e.get("type") == "handoff" for e in (events or ()))
 
-        with self._lock:
+        with self._subscriber_writer(msisdn):
             with self.session() as db:
+                if self.engine.dialect.name == "postgresql":
+                    # Тот же абонент сериализуется и между процессами. Замок
+                    # освобождается вместе с транзакцией, ожидание ограничено statement_timeout.
+                    key = int.from_bytes(blake2b(("appeals:" + msisdn).encode(), digest_size=8).digest(), signed=True)
+                    db.execute(select(func.pg_advisory_xact_lock(key)))
                 row = db.scalars(
                     select(AppealRow)
                     .where(AppealRow.msisdn == msisdn, AppealRow.status != "handed_off")
@@ -296,22 +330,20 @@ class AppealStore:
                 return appeal
 
     def list_for(self, msisdn: str) -> list[dict]:
-        with self._lock:
-            with self.session() as db:
-                rows = db.scalars(
-                    select(AppealRow)
-                    .where(AppealRow.msisdn == msisdn)
-                    .order_by(AppealRow.updated_at.desc())
-                ).all()
-                return [_row_to_appeal(row).summary() for row in rows]
+        with self.session() as db:
+            rows = db.scalars(
+                select(AppealRow)
+                .where(AppealRow.msisdn == msisdn)
+                .order_by(AppealRow.updated_at.desc())
+            ).all()
+            return [_row_to_appeal(row).summary() for row in rows]
 
     def get_for(self, msisdn: str, appeal_id: str) -> dict | None:
-        with self._lock:
-            with self.session() as db:
-                row = db.scalars(
-                    select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
-                ).first()
-                return _row_to_appeal(row).detail() if row else None
+        with self.session() as db:
+            row = db.scalars(
+                select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
+            ).first()
+            return _row_to_appeal(row).detail() if row else None
 
 
 def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> AppealStore | None:
@@ -334,12 +366,19 @@ def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> Appeal
     @app.get("/appeals")
     async def list_appeals(request: Request):
         session = _session(request)
-        return {"results": store.list_for(session.number)}
+        revision = session.revision
+        results = await run_in_threadpool(store.list_for, session.number)
+        if _session(request) is not session or session.revision != revision:
+            raise HTTPException(401, "Сессия изменилась, войдите заново")
+        return {"results": results}
 
     @app.get("/appeals/{appeal_id}")
     async def get_appeal(appeal_id: str, request: Request):
         session = _session(request)
-        detail = store.get_for(session.number, appeal_id)
+        revision = session.revision
+        detail = await run_in_threadpool(store.get_for, session.number, appeal_id)
+        if _session(request) is not session or session.revision != revision:
+            raise HTTPException(401, "Сессия изменилась, войдите заново")
         if detail is None:
             raise HTTPException(404, "Обращение не найдено")
         return detail

@@ -97,7 +97,8 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
                 events = decode_events(await client.post("/chat", headers=headers, json={"message": prompt}))
                 self.assertEqual(events[1]["rows"][0]["value"], "133,54 ₽")
             self.assertEqual(len(requests), 1)
-            status = (await client.get("/health")).json()["deepseek_trial"]
+            self.assertNotIn("deepseek_trial", (await client.get("/health")).json())
+            status = trial.status()
             self.assertEqual(status["input_tokens"], 290)
             self.assertEqual(status["remaining"], CALL_LIMIT - 1)
             call = app.state.metrics[-1]["calls"][0]
