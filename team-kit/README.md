@@ -75,10 +75,12 @@ docker compose -p motiv-deepseek -f docker-compose.yml -f compose.deepseek.yml u
 
 ```bash
 docker compose -p motiv-gigachat -f docker-compose.yml -f compose.gigachat.yml up --build -d
-python tests/compare_gigachat.py --cases ../../МОТИВ-100-офлайн-сценариев.md --output ../../МОТИВ-GigaChat-100-прогонов.md
+python tests/compare_gigachat.py --output МОТИВ-GigaChat-100-прогонов.md
 ```
 
 Сравнение использует одну разметку и одинаковый код агента в двух режимах. Состояние тестовой сборки и счётчики токенов доступны на [странице проверки](http://localhost:3002/api/health).
+
+Для команды в GitHub Actions доступен ручной запуск **Проверка модели МОТИВ** с ветки `main`. По умолчанию выбран GigaChat, в списке также есть DeepSeek. Каждый запуск проверяет один прямой запрос и одну реплику через провайдера. Секреты доступны серверу внутри этого запуска. Для интерактивного запуска на своём компьютере нужны собственные локальные секреты.
 
 ## Как устроено
 

@@ -21,6 +21,7 @@ export default function App() {
   const [hint, setHint] = useState(null);
   const [menu, setMenu] = useState(false);
   const [topUp, setTopUp] = useState(false);
+  const [highlightServices, setHighlightServices] = useState(false);
 
   const loadProfile = useCallback(() => {
     const session = getSession();
@@ -90,6 +91,8 @@ export default function App() {
           {authed && screen === 'home' && (
             <>
               <HomeScreen profile={profile} error={profileError} hint={hint}
+                highlightServices={highlightServices}
+                onHighlightServicesDone={() => setHighlightServices(false)}
                 onHint={(h) => goChat(h.message || null, 'home')} onOpenMenu={() => setMenu(true)}
                 onTopUp={() => setTopUp(true)} />
               <TabBar active="home" onNavigate={setScreen} />
@@ -97,7 +100,12 @@ export default function App() {
           )}
           {authed && screen === 'support' && (
             <>
-              <SupportScreen onOpenChat={() => goChat(null, 'support')} />
+              <SupportScreen
+                profile={profile}
+                onOpenChat={() => goChat(null, 'support')}
+                onTopUp={() => { setScreen('home'); setTopUp(true); }}
+                onSuggestChat={(text) => goChat(text, 'support')}
+              />
               <TabBar active="support" onNavigate={setScreen} />
             </>
           )}

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { IconChevronDown, IconUser } from '../icons';
 import { fmtPhone } from '../testUsers';
 
@@ -13,7 +13,16 @@ const AlertIcon = () => (
 const money = (x) => Number(x).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
 // Главный экран: данные — из GET /profile стенда. hint — проактивная подсказка агента (бонус).
-export default function HomeScreen({ profile, error, hint, onHint, onOpenMenu, onTopUp }) {
+export default function HomeScreen({ profile, error, hint, onHint, onOpenMenu, onTopUp, highlightServices, onHighlightServicesDone }) {
+  const servicesRef = useRef(null);
+
+  useEffect(() => {
+    if (!highlightServices || !servicesRef.current) return undefined;
+    servicesRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const t = setTimeout(() => { onHighlightServicesDone && onHighlightServicesDone(); }, 1800);
+    return () => clearTimeout(t);
+  }, [highlightServices, onHighlightServicesDone, profile]);
+
   if (error) return <div className="screen-body"><div className="card form-err">{error}</div></div>;
   if (!profile) return <div className="screen-body"><div className="typing" style={{ margin: 24 }}><span /><span /><span /></div></div>;
 
@@ -68,7 +77,13 @@ export default function HomeScreen({ profile, error, hint, onHint, onOpenMenu, o
             return <Usage key={u} value={p ? p.volume : '—'} unit={label} nominal={p ? p.nominal : null} />;
           })}
         </div>
-        <div className="t-services">Подключенные услуги · {services.length}
+        <div
+          ref={servicesRef}
+          className={'t-services' + (highlightServices ? ' t-services-hl' : '')}
+          role="button"
+          tabIndex={0}
+        >
+          Подключенные услуги · {services.length}
           <svg viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <path d="M9 6l6 6-6 6" />
           </svg>

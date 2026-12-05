@@ -1,6 +1,7 @@
 """Сравнение GigaChat и офлайн-режима на одном наборе через HTTP-контракт."""
 import argparse
 import asyncio
+import json
 import re
 import statistics
 import sys
@@ -26,6 +27,21 @@ FIELDS = {"balance": "Баланс", "tariff": "Тариф", "packs": "Оста�
 
 
 def load_cases(source):
+    if source.suffix == ".json":
+        rows = json.loads(source.read_text(encoding="utf-8"))
+        cases = [
+            (row["id"], row["group"], row["account"], row["text"], row.get("context", ""),
+             row["goal"], {LABELS[key] for key in row["goal"].split(", ")})
+            for row in rows
+        ]
+    else:
+        cases = parse_report(source)
+    if len(cases) != 100 or [case[0] for case in cases] != list(range(1, 101)):
+        raise ValueError("Ожидалось ровно 100 строк")
+    return cases
+
+
+def parse_report(source):
     group = account = None
     cases = []
     for line in source.read_text(encoding="utf-8").splitlines():
@@ -38,8 +54,6 @@ def load_cases(source):
         goal = re.search(r"Цель: (.+?)\. Маршрут:", reference)[1]
         cases.append((int(row), group, account, text, context[0].removesuffix("»") if context else "",
                       goal, {LABELS[key] for key in goal.split(", ")}))
-    if len(cases) != 100 or [case[0] for case in cases] != list(range(1, 101)):
-        raise ValueError("Ожидалось ровно 100 строк")
     return cases
 
 
@@ -199,7 +213,7 @@ async def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cases", type=Path, required=True)
+    parser.add_argument("--cases", type=Path, default=TEAM_KIT / "tests" / "slang_cases.json")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--url", default="http://127.0.0.1:3002/api")
     asyncio.run(run(parser.parse_args()))
