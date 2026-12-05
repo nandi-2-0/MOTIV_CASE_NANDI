@@ -21,7 +21,7 @@ from .demo import DemoStand, install, local_date
 from .deepseek import DeepSeekTrial
 from .gigachat import GigaChatTrial
 from .knowledge_extension import KnowledgeExtension
-from .models import ModelRouter, Route, direct_profile_route, direct_roaming_followup, handoff_grounded, service_changes_declined
+from .models import ModelRouter, OfflineLight, Route, direct_profile_route, direct_roaming_followup, handoff_grounded, service_changes_declined
 from .official import OfficialStand, install_official
 
 
@@ -52,7 +52,7 @@ ACCOUNT_SWITCH = re.compile(
     r"\b(?:смени\w*|переключ\w*|поменя\w*)\s+(?:(?:меня|мой|текущ\w*)\s+)?"
     r"(?:абонент\w*|аккаунт\w*|профил\w*)|\bвойд\w*\s+(?:за|как|под)\b"
 )
-CLARIFY = "Уточните, пожалуйста, что нужно проверить: интернет, баланс или списания?"
+CLARIFY = "Я помогаю с услугами Мотива. Если у вас вопрос по связи, тарифу или счёту, опишите его чуть подробнее."
 FALLBACK = "Не удалось получить подтверждённые данные. Попробуйте позже или обратитесь к оператору."
 
 
@@ -62,14 +62,6 @@ def message(text, buttons=None):
 
 def reply(label, text):
     return {"kind": "reply", "label": label, "text": text}
-
-
-def clarify():
-    return message(CLARIFY, [
-        reply("Интернет", "Не работает интернет"),
-        reply("Баланс", "Какой у меня баланс?"),
-        reply("Списания", "Почему списали деньги?"),
-    ])
 
 
 def protected(text, number):
@@ -288,6 +280,8 @@ async def respond(app, session, revision, authorization, text, trace):
         previous = session.previous if session.previous_kb == "роуминг" else tuple(
             intent for intent in session.previous if intent != "kb"
         )
+        if stand.read_only and re.search(r"\d|@|https?://|парол|паспорт|код из смс|токен", normalized(text)):
+            router = app.state.offline_router
         route = await router.route(text, previous)
     supplemental_query = None
     knowledge = getattr(stand, "knowledge", None)
@@ -395,7 +389,7 @@ async def respond(app, session, revision, authorization, text, trace):
                 events.append(message("Я помогаю с услугами Мотива: тарифом, связью и списаниями."))
                 outcome = "off_topic"
             else:
-                events.append(clarify())
+                events.append(message(CLARIFY))
                 outcome = "clarify"
         except IncompleteBilling:
             events.append(operator("Для ответа не хватает данных в профиле.", "Проверка данных абонента",
@@ -422,7 +416,8 @@ async def respond(app, session, revision, authorization, text, trace):
     return events
 
 
-def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None, trial=None, official=None):
+def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None, trial=None, official=None,
+               official_model=None):
     if official is not None and (demo or trial is not None):
         raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
     if trial is not None and (not demo or router is not None):
@@ -433,6 +428,12 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
     app.state.router = ModelRouter(mode="strong", strong=trial, timeout=getattr(trial, "turn_timeout", 9)) if trial is not None else (
         router or ModelRouter(mode=model_mode)
     )
+    app.state.offline_router = app.state.router
+    if official_model is not None:
+        if official is None:
+            raise ValueError("Для этой настройки модели нужен официальный стенд")
+        app.state.router = ModelRouter(light=OfflineLight(review_unknown=True), strong=official_model,
+                                       timeout=getattr(official_model, "turn_timeout", 9))
     app.state.metrics = []
     app.state.stand_transport = httpx.ASGITransport(app=app) if stand is not None else None
 
@@ -441,6 +442,8 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
         result = {"ok": True, "demo": demo}
         if official is not None:
             result["stand"] = "official_read_only"
+        if official_model is not None:
+            result["model"] = official_model.status()
         if trial is not None:
             result[getattr(trial, "status_key", "deepseek_trial")] = trial.status()
             if app.state.metrics:
@@ -527,12 +530,22 @@ def from_env():
     demo = os.getenv("MOTIV_DEMO") == "1"
     trial = None
     official = None
+    official_model = None
     use_deepseek = os.getenv("MOTIV_DEEPSEEK_TEST") == "1"
     use_gigachat = os.getenv("MOTIV_GIGACHAT_TEST") == "1"
     if os.getenv("MOTIV_OFFICIAL_READ") == "1":
         if demo or use_deepseek or use_gigachat:
             raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
         official = OfficialStand.from_file("/run/secrets/motiv_stand", knowledge=KnowledgeExtension())
+        provider = os.getenv("MOTIV_OFFICIAL_MODEL", "off")
+        if provider == "gigachat":
+            key = Path("/run/secrets/gigachat_api_key").read_text(encoding="utf-8").strip()
+            official_model = GigaChatTrial(key, "/run/secrets/gigachat_ca")
+        elif provider == "deepseek":
+            key = Path("/run/secrets/deepseek_api_key").read_text(encoding="utf-8").strip()
+            official_model = DeepSeekTrial(key)
+        elif provider != "off":
+            raise ValueError("Неизвестный провайдер официального стенда")
     if use_deepseek and use_gigachat:
         raise ValueError("Укажите одну модель для теста")
     if use_deepseek:
@@ -546,4 +559,5 @@ def from_env():
         key = Path("/run/secrets/gigachat_api_key").read_text(encoding="utf-8").strip()
         trial = GigaChatTrial(key, "/run/secrets/gigachat_ca")
     return create_app(demo=demo, model_mode=os.getenv("MOTIV_MODEL_MODE", "cascade"),
-                      static_dir=os.getenv("MOTIV_STATIC_DIR"), trial=trial, official=official)
+                      static_dir=os.getenv("MOTIV_STATIC_DIR"), trial=trial, official=official,
+                      official_model=official_model)

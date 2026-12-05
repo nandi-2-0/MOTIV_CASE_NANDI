@@ -27,6 +27,8 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_HOST_FINGERPRINT: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
           MOTIV_STAND_ENV: ${{ secrets.MOTIV_STAND_ENV }}
+          GIGACHAT_API_KEY: ${{ secrets.GIGACHAT_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -39,7 +41,14 @@ jobs:
           ssh-keyscan -T 10 -t ed25519 -- "$DEPLOY_HOST" > "$ssh_dir/known_hosts" 2>/dev/null
           actual=$(ssh-keygen -lf "$ssh_dir/known_hosts" | awk 'NR == 1 {print $2} END {if (NR != 1) exit 1}')
           [[ "$actual" == "$DEPLOY_HOST_FINGERPRINT" ]]
-          printf '%s' "$MOTIV_STAND_ENV" |
+          mkdir "$ssh_dir/bundle"
+          printf '%s' "${MOTIV_STAND_ENV:?}" > "$ssh_dir/bundle/motiv_stand.env"
+          printf '%s' "${GIGACHAT_API_KEY:?}" > "$ssh_dir/bundle/gigachat_api_key"
+          printf '%s' "${DEEPSEEK_API_KEY:?}" > "$ssh_dir/bundle/deepseek_api_key"
+          curl -fsS --proto "=https" --max-time 25 \
+            https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
+            -o "$ssh_dir/bundle/gigachat_ca.pem"
+          tar -C "$ssh_dir/bundle" -cf - motiv_stand.env gigachat_api_key deepseek_api_key gigachat_ca.pem |
             ssh -T -i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
               -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_dir/known_hosts" \
               -l "$DEPLOY_USER" -- "$DEPLOY_HOST" '
@@ -47,11 +56,14 @@ jobs:
                 umask 077
                 cd /opt/motiv/team-kit
                 mkdir -p .secrets
-                tmp=$(mktemp .secrets/motiv_stand.XXXXXX)
-                trap "rm -f -- \"$tmp\"" EXIT
-                cat > "$tmp"
-                test -s "$tmp"
-                mv -f -- "$tmp" .secrets/motiv_stand.env
+                tmp=$(mktemp -d .secrets/bundle.XXXXXX)
+                trap "rm -rf -- \"$tmp\"" EXIT
+                tar -xf - -C "$tmp"
+                for file in motiv_stand.env gigachat_api_key deepseek_api_key gigachat_ca.pem; do
+                  test -s "$tmp/$file"
+                  chmod 600 "$tmp/$file"
+                  mv -f -- "$tmp/$file" ".secrets/$file"
+                done
                 cd ..
                 git fetch origin main
                 script=$(git show origin/main:team-kit/deploy/deploy.sh)

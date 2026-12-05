@@ -266,7 +266,8 @@ button { font-family: inherit; }
 .conv-status.offline { color: var(--muted2); }
 .conv-clear { background: none; border: none; color: var(--muted2); cursor: pointer; font-size: 12px; padding: 4px; }
 
-.chat-body { display: flex; flex-direction: column; padding: 14px 14px 6px; background: var(--bg); }
+.chat-body { display: flex; flex-direction: column; min-height: 0; padding: 14px 14px 6px; background: var(--bg); }
+.chat-body > * { flex-shrink: 0; }
 
 .msg {
   max-width: 82%; padding: 10px 13px; border-radius: 16px; font-size: 14px;

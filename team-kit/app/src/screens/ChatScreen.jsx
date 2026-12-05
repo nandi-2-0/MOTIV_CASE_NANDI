@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { runAgent } from '../agent';
 import { getToken, handoff, withToken } from '../stand';
 import { IconBack, IconBot, IconSend, IconCopy, IconCheck } from '../icons';
@@ -40,7 +40,8 @@ const asHistoryText = (m) => m.text
 function resizeDraft(el) {
   if (!el) return;
   el.style.height = 'auto';
-  el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+  const borderHeight = el.offsetHeight - el.clientHeight;
+  el.style.height = `${Math.min(el.scrollHeight + borderHeight, 120)}px`;
 }
 
 export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChanged }) {
@@ -56,12 +57,15 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
   messagesRef.current = messages;
   const draftRef = useRef(draftMessage);
   draftRef.current = draftMessage;
-  const endRef = useRef(null);
+  const chatBodyRef = useRef(null);
   const inputRef = useRef(null);
   const seeded = useRef(false);
 
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, waiting]);
-  useEffect(() => { resizeDraft(inputRef.current); }, [draftMessage]);
+  useLayoutEffect(() => { resizeDraft(inputRef.current); }, [draftMessage]);
+  useLayoutEffect(() => {
+    const body = chatBodyRef.current;
+    body.scrollTop = body.scrollHeight;
+  }, [messages, waiting]);
 
   const push = (m) => setMessages((prev) => [...prev, { id: nid(), time: now(), ...m }]);
   const patch = (id, fn) => setMessages((prev) => prev.map((m) => (m.id === id ? fn(m) : m)));
@@ -206,7 +210,7 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
         {messages.length > 0 && <button className="conv-clear" onClick={clear}>Очистить</button>}
       </div>
 
-      <div className="screen-body chat-body">
+      <div className="screen-body chat-body" ref={chatBodyRef}>
         {messages.length === 0 && !waiting && (
           <div className="chat-empty">
             <div className="chat-empty-ic"><IconBot /></div>
@@ -276,7 +280,6 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
         })}
 
         {waiting && <div className="typing"><span /><span /><span /></div>}
-        <div ref={endRef} />
       </div>
 
       <div className="inputbar">

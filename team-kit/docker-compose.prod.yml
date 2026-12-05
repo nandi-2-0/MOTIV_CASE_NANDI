@@ -16,10 +16,20 @@ services:
     environment:
       MOTIV_DEMO: "0"
       MOTIV_OFFICIAL_READ: "1"
+      MOTIV_OFFICIAL_MODEL: ${MOTIV_OFFICIAL_MODEL:-gigachat}
     secrets:
       - motiv_stand
+      - gigachat_api_key
+      - gigachat_ca
+      - deepseek_api_key
     restart: unless-stopped
 
 secrets:
   motiv_stand:
     file: ./.secrets/motiv_stand.env
+  gigachat_api_key:
+    file: ./.secrets/gigachat_api_key
+  gigachat_ca:
+    file: ./.secrets/gigachat_ca.pem
+  deepseek_api_key:
+    file: ./.secrets/deepseek_api_key
