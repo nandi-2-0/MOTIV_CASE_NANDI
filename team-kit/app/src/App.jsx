@@ -7,7 +7,7 @@ import HomeScreen from './screens/HomeScreen';
 import SupportScreen from './screens/SupportScreen';
 import ChatScreen from './screens/ChatScreen';
 import LoginScreen from './screens/LoginScreen';
-import { getSession, getProfile, getToken } from './stand';
+import { getSession, getProfile, getToken, READ_ONLY } from './stand';
 import { proactiveHint } from './agent';
 
 // Макет приложения Мотива: Главная (данные со стенда), Поддержка, чат с агентом.
@@ -94,7 +94,7 @@ export default function App() {
                 highlightServices={highlightServices}
                 onHighlightServicesDone={() => setHighlightServices(false)}
                 onHint={(h) => goChat(h.message || null, 'home')} onOpenMenu={() => setMenu(true)}
-                onTopUp={() => setTopUp(true)} />
+                onTopUp={READ_ONLY ? undefined : () => setTopUp(true)} />
               <TabBar active="home" onNavigate={setScreen} />
             </>
           )}
@@ -103,7 +103,7 @@ export default function App() {
               <SupportScreen
                 profile={profile}
                 onOpenChat={() => goChat(null, 'support')}
-                onTopUp={() => { setScreen('home'); setTopUp(true); }}
+                onTopUp={READ_ONLY ? undefined : () => { setScreen('home'); setTopUp(true); }}
                 onSuggestChat={(text) => goChat(text, 'support')}
               />
               <TabBar active="support" onNavigate={setScreen} />
