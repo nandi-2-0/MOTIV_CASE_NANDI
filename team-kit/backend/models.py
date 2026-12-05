@@ -9,6 +9,7 @@ from time import perf_counter
 from typing import Protocol
 
 from .billing_queries import billing_read_requested, debit_query, number_block_requested, refund_requested
+from .chat_diagnostics import record
 from .intent_graph import retrieve_intent
 
 
@@ -132,8 +133,33 @@ _PAYMENT_PROBLEM = (
 )
 _HUMAN = r"(?:оператор\w*|(?:жив\w*\s+)?человек\w*|сотрудник\w*\s+поддержк\w*|специалист\w*)"
 _HUMAN_HELP = (
-    rf"\b(?:нуж\w*|можно|позов\w*|соедин\w*|переключ\w*|поговор\w*)\b[^.!?]{{0,34}}\b{_HUMAN}\b"
+    rf"\b(?:нуж\w*|хочу|можно|дайте|позов\w*|соедин\w*|перевед\w*|переключ\w*|поговор\w*)\b[^.!?]{{0,34}}\b{_HUMAN}\b"
     r"|\bпереда\w*\s+(?:(?:мое|это)\s+)?обращени\w*\b|\bживой человек\b"
+)
+_OPERATOR_REQUEST = (
+    rf"\b(?:позов\w*|позва\w*|вызов\w*|соедин\w*|перевед\w*|перевест\w*|переключ\w*|дайте)"
+    rf"(?:[\s,]+(?:меня|пожалуйста|тогда|к|с|со|на)){{0,5}}[\s,]+{_HUMAN}\b"
+    rf"|\b(?:нуж\w*|хочу|можно)\s+(?:мне\s+)?{_HUMAN}\b"
+    rf"|\b(?:поговорить|пообщаться)\s+(?:с|со)\s+{_HUMAN}\b"
+    r"|\bпереда(?:й|йте|ть)\s+(?:(?:мое|это)\s+)?обращени\w*\b"
+)
+_QUOTED_SPEECH = re.compile(r'«[^»]*»|“[^”]*”|„[^“]*“|"[^"]*"')
+_OPERATOR_CLAUSES = re.compile(r"[.!?;\n]+|,\s*а\s+|(?:\s*,\s*|\s+)\b(?:но|однако|зато)\b\s+")
+_REPORTED_SPEECH = (
+    r"\b(?:говорил\w*|сказал\w*|слышал\w*|прочитал\w*|советовал\w*|посоветовал\w*|рекомендовал\w*|попросил\w*)\b"
+)
+_OPERATOR_DECLINE = (
+    rf"\b{_HUMAN}\s+(?:(?:мне|сейчас|пока)\s+)*не\s+нуж\w*"
+    rf"|\b(?:не\s+(?:(?:надо|нужно|хочу|прошу)\s+)?(?:нужен|зов\w*|позов\w*|переда\w*|перевод\w*|соедин\w*|переключ\w*|связыва\w*)|без)"
+    rf"[^.!?]{{0,34}}\b{_HUMAN}\b"
+    rf"|\bне\s+(?:хочу|прошу),?\s+(?:чтобы\s+)?[^.!?]{{0,25}}\b{_HUMAN}\b"
+    r"|\bне\s+переда\w*\s+(?:мое\s+)?обращен"
+)
+_OPERATOR_CONTACT = (
+    rf"\b(?:как|где)\s+(?:мне\s+)?(?:поговорить|связаться|соединиться|найти|дозвониться)\b"
+    rf"[^.!?]{{0,34}}\b{_HUMAN}\b"
+    r"|(?:^\s*|\b(?:какой|где|дайте|нужен|подскаж\w*|скаж\w*)\s+(?:мне\s+)?)"
+    r"(?:номер|контакт\w*|телефон)\s+(?:службы\s+)?(?:оператор\w*|поддержк\w*)\b"
 )
 _OPERATOR = (
     r"\bоператор(?:а|у|ом)?\b|" + _HUMAN_HELP + r"|(?:перенос|перенес|перенест)\w*[^.!?]{0,35}номер|"
@@ -321,14 +347,14 @@ def direct_profile_route(message: str) -> Route | None:
                      if re.fullmatch(pattern, query)), None)
 
     single = match(text)
-    if single:
+    if single and (single != "operator" or operator_handoff_preference(message) is True):
         return Route((single,), False, "", "rules", (), 0)
     parts = [part for part in re.split(r"\s+и\s+|[;?!,]+\s*|\.\s+", text)
              if not re.fullmatch(_SERVICE_DECLINE_CLAUSE, part)]
     if not parts:
         return None
     intents = tuple(match(part) for part in parts)
-    if all(intents):
+    if all(intents) and ("operator" not in intents or operator_handoff_preference(message) is True):
         return Route(tuple(dict.fromkeys(intents)), False, "", "rules", (), 0)
     return None
 
@@ -386,6 +412,48 @@ def service_changes_declined(text: str) -> bool:
 
 def _service_clauses(message: str) -> list:
     return [segment for part in _SEGMENTS.split(message) if (segment := part.strip())]
+
+
+def operator_handoff_preference(message: str) -> bool | None:
+    """Return whether the current speaker requests or rules out a transfer."""
+    text = _normalize(message)
+    unquoted = _QUOTED_SPEECH.sub(" ", text)
+    quoted_request = any(_has(_HUMAN, quote) or _has(_HUMAN_HELP, quote) for quote in _QUOTED_SPEECH.findall(text))
+    preference = False if quoted_request else None
+    conditional = False
+    for clause in _OPERATOR_CLAUSES.split(unquoted):
+        if not clause.strip():
+            continue
+        conditional = _has(r"\b(?:если|в случае|при условии)\b", clause) or (
+            conditional and _has(r"^\s*то\b", clause)
+        )
+        if _has(_OPERATOR_DECLINE, clause):
+            preference = False
+        elif _has(_OPERATOR_REQUEST, clause) or re.fullmatch(rf"\s*{_HUMAN}(?:,?\s+пожалуйста)?\s*", clause):
+            preference = not (conditional or _has(_REPORTED_SPEECH, clause) or _has(_OPERATOR_CONTACT, clause))
+        elif _has(_OPERATOR_CONTACT, clause) or (
+            _has(_HUMAN, clause) and (conditional or _has(_REPORTED_SPEECH, clause))
+        ):
+            preference = False
+    return preference
+
+
+def self_service_deactivation_requested(message: str) -> bool:
+    text = _QUOTED_SPEECH.sub(" ", _normalize(message))
+    for clause in _OPERATOR_CLAUSES.split(text):
+        if not _has(r"\b(?:подписк\w*|услуг\w*|сервис\w*)\b", clause):
+            continue
+        if not _has(_DEACTIVATE, clause) and not _has(r"\b(?:убрать|снять)\b", clause):
+            continue
+        if _has(r"\b(?:как|где|сам|сама|самому|самой|самостоятельно)\b", clause) and not _has(_REPORTED_SPEECH, clause):
+            return True
+    return False
+
+
+def operator_contacts_requested(message: str) -> bool:
+    text = _QUOTED_SPEECH.sub(" ", _normalize(message))
+    return any(_has(_OPERATOR_CONTACT, clause) and not _has(_REPORTED_SPEECH, clause)
+               for clause in _OPERATOR_CLAUSES.split(text))
 
 
 def _diagnostic_status(text: str) -> bool | None:
@@ -504,24 +572,36 @@ def handoff_grounded(text: str, previous: tuple[str, ...], intent: str) -> bool:
     if intent == "refund":
         decision = refund_requested(text, previous)
         if decision is not None:
+            record("handoff_grounding", intent=intent, allowed=decision, rule="refund_request")
             return decision
     normalized = _normalize(text)
-    if intent == "operator" and _has(
-        rf"\b{_HUMAN}\s+(?:мне\s+)?не\s+нуж\w*"
-        rf"|\b(?:не (?:нужен|зови\w*|перевод\w*|соедин\w*)|без)\s+(?:меня\s+)?(?:к\s+)?{_HUMAN}"
-        r"|\bне\s+переда\w*\s+(?:мое\s+)?обращен",
-        normalized,
-    ):
-        return False
+    if intent == "operator":
+        preference = operator_handoff_preference(text)
+        if preference is not None:
+            record("handoff_grounding", intent=intent, allowed=preference,
+                   rule="explicit_operator_request" if preference else "operator_request_not_authorized")
+            return preference
     if intent == "operator" and _has(
         r"\b(?:нуж\w*|получ\w*|выда\w*|замен\w*|восстанов\w*)\b[^.!?]{0,30}"
         r"\b(?:нов\w*\s+сим[ -]?карт\w*|замен\w*\s+сим[ -]?карт\w*|дубликат\w*\s+сим[ -]?карт\w*)\b",
         normalized,
     ):
+        record("handoff_grounding", intent=intent, allowed=True, rule="sim_replacement")
         return True
-    return any(intent in _known_intents(_normalize(segment), previous) for segment in _service_clauses(text)) or (
-        intent == "operator" and (payment_problem(normalized) or _follow_up(normalized, previous)[0] == "operator")
-    )
+    if intent != "operator" and any(
+        intent in _known_intents(_normalize(segment), previous) for segment in _service_clauses(text)
+    ):
+        record("handoff_grounding", intent=intent, allowed=True, rule="known_clause_intent")
+        return True
+    if intent == "operator":
+        if payment_problem(normalized):
+            record("handoff_grounding", intent=intent, allowed=True, rule="payment_problem")
+            return True
+        if _follow_up(normalized, previous)[0] == "operator":
+            record("handoff_grounding", intent=intent, allowed=True, rule="operator_followup")
+            return True
+    record("handoff_grounding", intent=intent, allowed=False, rule="no_match")
+    return False
 
 
 def _known_intents(segment: str, previous: tuple[str, ...]) -> list[str]:
@@ -910,6 +990,11 @@ class ModelRouter:
             name, task, input_tokens, output_tokens,
             (perf_counter() - start) * 1000, error, simulated, validation_error=validation_error,
         )
+        record("model_result", provider=name, task=task, simulated=simulated,
+               status=error or "ok", validation_error=validation_error,
+               intents=payload["intents"] if task == "classify" and error is None else [],
+               needs_review=payload["needs_review"] if task == "classify" and error is None else None,
+               proposed_kb=bool(payload["kb_query"]) if task == "classify" and error is None else False)
         return (None if error else payload), call
 
     async def route(self, message: str, previous: tuple[str, ...] = ()) -> Route:
@@ -928,6 +1013,10 @@ class ModelRouter:
             source = "light"
             retries = int(payload is None)
         if payload is None or payload["needs_review"]:
+            reason = "strong_mode" if self.mode == "strong" else (
+                "light_failed" if payload is None else "light_requested_review"
+            )
+            record("model_escalation", reason=reason)
             payload, call = await self._invoke(
                 self.strong, "strong", "classify", (message, previous),
                 lambda result: _validate_route(result, message),
@@ -943,6 +1032,7 @@ class ModelRouter:
                 retries += 1
         model_plan = payload if source == "strong" and not calls[-1].simulated else None
         if payload is None or payload["needs_review"]:
+            record("model_fallback", reason="provider_failed" if payload is None else "provider_requested_review")
             payload = _classify(message, previous, broad=True)
             source = "fallback"
         intents = list(payload["intents"])
@@ -1081,9 +1171,13 @@ class ModelRouter:
             parsed_amount = debit_query(message, refund="refund" in intents and "charges" not in intents).amount
             if parsed_amount is not None:
                 amount = parsed_amount
+        kb_query = grounded_kb_topic(payload["kb_query"], message)
+        record("router_selection", source=source, proposed=payload["intents"],
+               selected=list(dict.fromkeys(intents or ["clarify"])),
+               kb_grounding="accepted" if kb_query else "rejected" if payload["kb_query"] else "not_proposed")
         return Route(
             tuple(dict.fromkeys(intents or ["clarify"])), _yesterday(normalized), services[0][1] if services else "",
-            source, tuple(calls), retries, tuple(services), grounded_kb_topic(payload["kb_query"], message), operation_date, amount,
+            source, tuple(calls), retries, tuple(services), kb_query, operation_date, amount,
             tuple(payload["intents"]), requested_horizon(message) if coverage or "coverage" in intents else None,
             source == "fallback" and not (coverage or requested) and not (
                 _diagnostic_status(normalized) is False

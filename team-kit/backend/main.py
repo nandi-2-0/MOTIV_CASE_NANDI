@@ -8,7 +8,7 @@ import re
 import secrets
 from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields as dataclass_fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import perf_counter
@@ -26,20 +26,27 @@ from starlette.concurrency import run_in_threadpool
 
 from .billing import EXTRA_DATA, Diagnosis, IncompleteBilling, connection_signals, diagnose, parse_profile, rub
 from .billing_queries import amount_parameter, debit_query, number_block_requested
+from .billing_scenarios import search_billing_scenario
+from .chat_diagnostics import collect_steps, record
 from .demo import DemoStand, install, local_date
 from .deepseek import DeepSeekTrial
 from .gigachat import GigaChatTrial
 from .followups import select_followups, service_clarification_followups
-from .knowledge_extension import KnowledgeExtension, TETHERING_GUIDE, entities, words
+from .knowledge_extension import (
+    KB_TOPICS, KnowledgeExtension, entities, kb_title, kb_topic, reverse_tethering_requested, tethering_answer,
+    source_link, verified_topic_answer, words,
+)
 from .models import (
     DAY_WORDS, TRAFFIC_EXHAUSTED, ModelRouter, OfflineLight, Route, ambiguous_fault, diagnostic_retry, direct_profile_route,
     direct_refund_reference, direct_roaming_followup, direct_traffic_offer,
-    handoff_grounded, payment_problem, refund_reference,
-    requested_traffic_offer, roaming_followup_question, service_changes_declined, requested_pack_units,
+    handoff_grounded, operator_contacts_requested, operator_handoff_preference, payment_problem, refund_reference,
+    self_service_deactivation_requested,
+    requested_horizon, requested_pack_units, requested_traffic_offer, roaming_followup_question, service_changes_declined,
 )
 from .appeals import install_appeals
 from .official import OfficialStand, install_official
 from .security import BoundedBody, RequestLimits, contains_secret, model_subscriber, security_text
+from .support_continuity import HotspotFacts, support_update
 
 
 class ChatIn(BaseModel):
@@ -59,7 +66,7 @@ class ProfileUnavailable(Exception):
 
 PERSONAL = {"balance", "tariff", "packs", "next_charge", "charges", "diagnose",
             "activate", "deactivate", "service_price", "service_options", "refund", "operator",
-            "payments", "coverage", "debt", "connection_blockers"}
+            "payments", "coverage", "debt", "connection_blockers", "incoming_calls"}
 CARD_FIELDS = {"balance", "tariff", "packs", "next_charge"}
 CHECK_LABELS = {
     "diagnose": "связь", "charges": "детализацию списаний", "payments": "историю пополнений",
@@ -177,6 +184,8 @@ def read_card(profile, intents, *, units=()):
             rows.append(("Остатки пакетов", None))
     values = [{"label": label, "value": "Нет данных" if value is None
                else rub(value) if isinstance(value, int) else value} for label, value in rows]
+    record("profile_card", intents=list(intents), pack_units=list(units),
+           labels=[label for label, _ in rows])
     return {"type": "card", "title": "Данные абонента", "rows": values}
 
 
@@ -369,6 +378,7 @@ def options_answer(profile, target, condition):
 
 def services_for(stand, session, profile, action, query):
     matched = matching_services(profile, query)
+    record("service_action_lookup", intent=action, matches=len(matched))
     if not matched:
         event = message("Уточните название услуги, которой хотите управлять.")
         event["followups"] = service_clarification_followups(profile.services.values(), action, query)
@@ -450,6 +460,7 @@ def in_period(day, period):
 
 
 def operation_target(text, profile, explicit=None):
+    ringback = r"\b(?:мелоди\w*|музык\w*)\s+вместо\s+(?:обычн\w*\s+)?гуд\w*\b"
     if explicit:
         # Descriptions of the debit itself carry no information about the purchased service.
         subject, finance_words = re.subn(
@@ -462,7 +473,9 @@ def operation_target(text, profile, explicit=None):
             # A verb plus the same amount in words is also just the amount constraint.
             if amount_parameter(subject.strip(" ,.:;!?₽")) is not None:
                 subject = ""
-        terms = words(subject)
+        terms = words(re.sub(ringback, "мелодия", subject))
+        if re.fullmatch(r"гуд\w*", subject.strip()) and re.search(ringback, normalized(text)):
+            terms = frozenset({"мелод"})
         if terms:
             if terms <= {"подпи"}:
                 # Reading general history after a guess about a subscription is not a request to filter it.
@@ -641,6 +654,7 @@ async def read_stand(app, authorization, path, **params):
     # У агента есть только эти две операции, обе читающие.
     if path not in {"/profile", "/kb/search"}:
         raise ValueError("Недопустимый метод агента")
+    record("stand_read", resource=path, result="started")
     deadline = 8 if app.state.stand.read_only else 4.5
     async with httpx.AsyncClient(
         transport=app.state.stand_transport, base_url="http://stand.local", timeout=deadline
@@ -652,9 +666,12 @@ async def read_stand(app, authorization, path, **params):
             response.raise_for_status()
             payload = response.json()
         except (httpx.HTTPError, ValueError, TimeoutError, asyncio.TimeoutError) as exc:
+            record("stand_read", resource=path, result="failed")
             raise ProfileUnavailable from exc
     if not isinstance(payload, dict):
+        record("stand_read", resource=path, result="invalid_shape")
         raise ProfileUnavailable
+    record("stand_read", resource=path, result="ok")
     return payload
 
 
@@ -689,30 +706,45 @@ async def respond(app, session, revision, authorization, text, trace):
     router = app.state.router
     credential_in_text = stand.contains_credential(text, session)
     if not credential_in_text and number_block_requested(text):
+        record("guard", reason="number_block_support")
         trace.update(route="rules", intents=["number_block"], executed_tasks=["number_block"])
         trace["outcomes"].append("handoff")
         return [message("С блокировкой номера поможет поддержка МОТИВ после проверки владельца. "
                         "Если номер оформлен на другого человека, обратиться должен владелец. "
                         "Данные паспорта и коды в этот чат присылать не нужно.")]
     if protected(text, session.number) or credential_in_text:
+        record("guard", reason="protected_input")
         trace["outcomes"].append("blocked")
         app.state.limits.events.append({"operation": "chat", "result": "blocked"})
         return [message("Я могу помочь только с вашим аккаунтом и безопасными действиями по услугам Мотива.")]
     if ACCOUNT_SWITCH.search(normalized(text)):
+        record("guard", reason="account_switch")
         trace["outcomes"].append("blocked")
         return [message("Сменить абонента можно через меню приложения. Чат работает с текущим входом.")]
     if CHAT_CONFIRMATION.search(text):
+        record("guard", reason="chat_confirmation")
         trace.update(route="rules")
         trace["outcomes"].append("blocked")
         return [message("Действие не выполнено. Коды подтверждения в чате не принимаются.")]
 
     service_declined = service_changes_declined(text)
     traffic_offer = requested_traffic_offer(text)
-    retry_diagnostic = bool(session.diagnostic_step and diagnostic_retry(text))
+    current_message = text
+    operator_preference = operator_handoff_preference(current_message)
+    service_help = self_service_deactivation_requested(current_message)
+    contact_help = operator_contacts_requested(current_message)
+    support_intent, hotspot_facts = support_update(text, session.previous_kb, session.hotspot_facts,
+                                                   session.pending_request)
+    retry_diagnostic = bool(session.diagnostic_step and diagnostic_retry(text)
+                            and not (service_help or contact_help or support_intent))
+    record("turn_context", previous_intents=list(session.previous), pending=bool(session.pending_request),
+           diagnostic_retry=retry_diagnostic, unresolved_before=session.unresolved_turns)
     if retry_diagnostic and not re.search(r"оператор|человек|сотрудник|специалист", normalized(text)):
         session.unresolved_turns += 1
+        record("clarification_counter", count=session.unresolved_turns, reason="diagnostic_retry")
         trace.update(route="rules", intents=["clarify"])
-        if session.unresolved_turns >= 3:
+        if session.unresolved_turns >= 3 and operator_preference is not False:
+            record("handoff_decision", reason="diagnostic_retry_limit")
             session.unresolved_turns = 0
             trace["outcomes"].append("handoff")
             return [operator(
@@ -727,31 +759,52 @@ async def respond(app, session, revision, authorization, text, trace):
             2: "Чтобы сузить причину, уточните, проходят ли звонки с этой SIM и есть ли значок мобильной сети. "
                "Что меняется после выключения и включения мобильных данных?",
         }
-        return [message(questions[session.unresolved_turns])]
-    route = direct_profile_route(text) or direct_roaming_followup(text, session.previous_kb)
+        return [message(questions[min(session.unresolved_turns, 2)])]
+    route = direct_profile_route(text)
+    record("direct_route", candidates=list(route.intents) if route else [])
+    selection = "direct_rule"
+    if route is None and support_intent:
+        route = Route((support_intent,), False, "", "rules", (), 0)
+        selection = "support_update"
+    if route is None:
+        route = direct_roaming_followup(text, session.previous_kb)
+        selection = "roaming_followup"
     if route is None and re.fullmatch(
         r"(?:а )?(?:сколько (?:еще )?осталось|остаток (?:сейчас )?какой)", normalized(text)
     ):
         referents = set(session.previous) & {"balance", "packs"}
         if len(referents) == 1:
             route = Route(tuple(referents), False, "", "rules", (), 0)
+            selection = "remaining_followup"
         else:
+            record("route_selection", selected=["clarify"], reason="ambiguous_remaining_followup")
             trace.update(route="rules", intents=["clarify"])
             trace["outcomes"].append("clarify")
             return [message("Какой остаток проверить — деньги, интернет или минуты?")]
     payment_followup = "payments" in session.previous and bool(PAYMENT_FOLLOWUP.fullmatch(normalized(text)))
     if route is None and payment_followup:
         route = Route(("payments",), False, "", "rules", (), 0)
+        selection = "payment_followup"
     if route is None and service_declined and PRICE_REQUEST.search(text) and not re.search(
         r"\b(?:баланс|рубли|тариф|списание|платеж|остаток|минуты|смс|оператор)\b", normalized(text)
     ):
         route = Route(("service_price",), False, text, "rules", (), 0)
+        selection = "price_without_service_change"
     if route is None and traffic_offer and direct_traffic_offer(text):
         route = Route(("packs",), False, "", "rules", (), 0)
+        selection = "traffic_offer_rule"
     if route is None and direct_refund_reference(text):
         route = Route(("refund",), False, "", "rules", (), 0)
-    if route is None and retry_diagnostic:
+        selection = "refund_reference"
+    if route is None and retry_diagnostic and operator_preference is not False:
         route = Route(("operator",), False, "", "rules", (), 0)
+        selection = "diagnostic_retry"
+    if route is None and not (session.pending_request or service_help or contact_help or contains_secret(text)):
+        if candidate := search_billing_scenario(text):
+            route = Route((candidate.intent,), False, "", "rules", (), 0,
+                          horizon_days=requested_horizon(text) if candidate.intent == "coverage" else None)
+            selection = "billing_search"
+            record("billing_search", selected=candidate.intent, reason=candidate.reason)
     if route is None:
         previous = session.previous if session.previous_kb == "роуминг" else tuple(
             intent for intent in session.previous if intent != "kb"
@@ -761,32 +814,80 @@ async def respond(app, session, revision, authorization, text, trace):
         routing_text = text
         if session.pending_request and not private_for_model(text):
             routing_text = session.pending_request + "\nУточнение абонента: " + text
+        selection = "model_router"
+        record("router_input", offline_for_privacy=router is app.state.offline_router,
+               reused_pending=routing_text != text, previous_intents=list(previous))
         route = await router.route(routing_text, previous)
         if routing_text != text:
             # Parameter fragments must belong to this turn or the retained request.
             text = routing_text
+    record("route_selection", selected=list(route.intents), reason=selection)
+    operator_authorized = "operator" in route.intents and (
+        (retry_diagnostic and operator_preference is not False)
+        or handoff_grounded(current_message, session.previous, "operator")
+    )
+    if "operator" in route.intents and not operator_authorized:
+        route = replace(route, intents=tuple(intent for intent in route.intents if intent != "operator") or ("clarify",))
+        record("route_adjustment", reason="operator_not_grounded_in_current_turn", selected=list(route.intents))
+    if service_help:
+        other_intents = (intent for intent in route.intents if intent not in {
+            "activate", "deactivate", "clarify", "off_topic", "kb",
+        })
+        route = replace(route, intents=("service_help", *other_intents), unresolved=False)
+        record("route_adjustment", reason="self_service_deactivation", selected=list(route.intents))
+    if contact_help:
+        other_intents = (intent for intent in route.intents if intent not in {"clarify", "off_topic"})
+        route = replace(route, intents=("operator_contacts", *other_intents), unresolved=False)
+        record("route_adjustment", reason="operator_contact_information", selected=list(route.intents))
     if route.model_plan is None and service_declined and PRICE_REQUEST.search(text):
         labels = tuple(intent for intent in route.intents if intent not in {"clarify", "off_topic", "packs"})
         route = replace(route, intents=tuple(dict.fromkeys((*labels, "service_price"))), service_query=text)
+        record("route_adjustment", reason="price_without_service_change", selected=list(route.intents))
     if set(route.intents) <= {"clarify", "operator", "off_topic"} and not handoff_grounded(text, session.previous, "operator"):
         if re.search(r"\b(?:минут\w*|звонк\w*)\b", normalized(text)) and re.search(
             r"\b(?:деньг\w*|баланс\w*|рубл\w*)\b", normalized(text)
         ):
             route = replace(route, intents=("balance", "packs", "clarify"))
+            record("route_adjustment", reason="call_and_balance_keywords", selected=list(route.intents))
     if traffic_offer and not {"packs", "service_price"}.intersection(route.intents):
         route = replace(route, intents=tuple(intent for intent in route.intents if intent != "clarify") + ("packs",))
+        record("route_adjustment", reason="traffic_offer", selected=list(route.intents))
     supplemental_query = None
     knowledge = getattr(stand, "knowledge", None)
-    tethering = route.kb_query == "режим модема" or "tethering" in entities(text)
+    topic = kb_topic(text)
+    topic_routes = {"clarify", "kb", "off_topic"}
+    if topic == "rollover":
+        topic_routes.update({"packs", "tariff"})
+    elif topic in {"international_call", "roaming_call"}:
+        topic_routes.add("service_price")
+    topic_in_scope = topic is not None and set(route.intents) <= topic_routes
+    verified_topic = None
+    reverse_tethering = reverse_tethering_requested(text)
+    tethering = not reverse_tethering and (route.kb_query == "режим модема" or "tethering" in entities(text))
     if tethering and set(route.intents) <= {"clarify", "kb", "off_topic"}:
         route = replace(route, intents=("kb",), kb_query="режим модема")
+        record("route_adjustment", reason="tethering_topic", selected=list(route.intents))
     if knowledge is not None and (
-        "kb" in route.intents or (route.intents == ("clarify",) and route.source != "rules")
+        topic_in_scope or "kb" in route.intents or (route.intents == ("clarify",) and route.source != "rules")
         or (route.intents == ("operator",) and not handoff_grounded(text, session.previous, "operator"))
     ):
+        record("kb_lookup", phase="local_precheck")
         supplemental_query = knowledge.search(text, session.region, precise=True)
-        if supplemental_query and "kb" not in route.intents:
+        if topic_in_scope and supplemental_query and kb_title(supplemental_query["title"]) == kb_title(KB_TOPICS[topic][1]):
+            verified_topic = topic
+            query = "роуминг" if topic == "roaming_call" else KB_TOPICS[topic][0]
+            intents = ["kb"]
+            if "packs" in route.intents and re.search(r"\bсколько\b", normalized(text)) and re.search(
+                r"\b(?:осталось|остаток)\b", normalized(text)
+            ):
+                intents.insert(0, "packs")
+            route = replace(route, intents=tuple(intents), source="rules", kb_query=query, unresolved=False)
+            record("route_adjustment", reason="verified_kb_topic", topic=topic, selected=intents)
+        elif supplemental_query and "kb" not in route.intents:
             route = replace(route, intents=("kb",), source="rules", kb_query=supplemental_query["title"])
+            record("route_adjustment", reason="local_kb_match", selected=list(route.intents))
+    else:
+        record("kb_lookup", phase="local_precheck", result="index_unavailable" if knowledge is None else "route_ineligible")
     parameters = route.parameters or {}
     trace.update(intents=list(route.intents), classified_intents=list(route.classified_intents),
                  route=route.source, retries=route.retries, executed_tasks=[],
@@ -808,7 +909,12 @@ async def respond(app, session, revision, authorization, text, trace):
         trace["reads"].append("profile")
         profile = parse_profile(await read_stand(app, authorization, "/profile"))
         if profile.owner_number is None or re.sub(r"\D", "", profile.owner_number)[-10:] != session.number:
+            record("profile", result="owner_mismatch")
             raise ProfileUnavailable
+        record("profile", result="loaded", available=[
+            field.name for field in dataclass_fields(profile)
+            if field.name != "owner_number" and getattr(profile, field.name) is not None
+        ])
 
     events = []
     checked_facts = {}
@@ -824,11 +930,40 @@ async def respond(app, session, revision, authorization, text, trace):
         outcome = "self"
         try:
             trace["executed_tasks"].append(intent)
+            record("execute", intent=intent)
             if intent == "coverage":
+                record("profile_fields", intent=intent, fields=["balance", "fee", "next_charge"])
                 answer = coverage_answer(profile, route.horizon_days)
                 events.append(message(answer))
                 checked_facts[intent] = answer
+            elif intent == "connection_focus":
+                events.append(message("Мобильный интернет работает. Что именно не получается со звонками: "
+                                      "вам не могут дозвониться или вы не можете позвонить сами?"))
+            elif intent == "incoming_calls":
+                record("profile_fields", intent=intent, fields=["owner_number"])
+                events.append(message(
+                    "Проверяю входящие звонки. По доступным полям профиля нельзя установить причину недоступности номера. "
+                    "Проверьте, что SIM МОТИВ включена и телефон зарегистрирован в сети, затем попросите другого человека "
+                    "позвонить вам. Если не дозванивается только один человек, проверьте список заблокированных номеров. "
+                    "Вам не могут дозвониться с разных номеров или только с одного?"
+                ))
+            elif intent == "hotspot_support":
+                record("hotspot_facts", connected_without_access=hotspot_facts.connected_without_access,
+                       phone_online=hotspot_facts.phone_online)
+                if hotspot_facts.connected_without_access and hotspot_facts.phone_online:
+                    answer = ("На телефоне мобильный интернет работает, а второе устройство подключено к точке доступа без интернета. "
+                              "На втором устройстве забудьте эту сеть Wi-Fi и подключитесь заново. "
+                              "Если интернет не появится, проверьте, работает ли раздача с другого устройства. "
+                              "Доступность раздачи по вашему тарифу по этим данным подтвердить нельзя.")
+                elif hotspot_facts.connected_without_access:
+                    answer = ("Второе устройство уже подключено к точке доступа. Отключите Wi-Fi на телефоне и проверьте, "
+                              "открывается ли сайт на самом телефоне через мобильные данные.")
+                else:
+                    answer = ("На телефоне мобильный интернет работает. Второе устройство видит точку доступа и подключается к ней "
+                              "или подключение к Wi-Fi не устанавливается?")
+                events.append(message(answer))
             elif intent == "debt":
+                record("profile_fields", intent=intent, fields=["balance"])
                 debt = max(0, -profile.balance) if profile.balance is not None else None
                 answer = f"До нулевого баланса не хватает {rub(debt)}." if debt else (
                     "По профилю задолженности нет." if debt == 0 else "Нет подтверждённых данных о балансе.")
@@ -867,6 +1002,7 @@ async def respond(app, session, revision, authorization, text, trace):
                 checked_facts[intent] = event["text"]
                 events.append(event)
             elif intent == "charges":
+                record("profile_fields", intent=intent, fields=["operations"])
                 if session.revision == revision:
                     session.last_charge_scope = (None, None)
                     session.shown_operations = ()
@@ -895,7 +1031,9 @@ async def respond(app, session, revision, authorization, text, trace):
                     continue
                 exact_day = period[0] if period and len(period) == 1 else None
                 facts, buttons, operations = charge_facts(stand, session, profile, exact_day, amount,
-                                                          period=period, target=target, offer_changes=allow_service_offers)
+                                                          period=period, target=target,
+                                                          offer_changes=allow_service_offers and selection != "billing_search"
+                                                          and route.model_plan is None)
                 if query.occurrences is not None:
                     facts[0] = (f"Проверка повторных списаний на {rub(query.amount)}. "
                                 f"Совпадающих операций в истории: {len(operations)}. "
@@ -950,18 +1088,33 @@ async def respond(app, session, revision, authorization, text, trace):
                 checked_facts[intent] = answer
             elif intent in {"activate", "deactivate"}:
                 if stand.read_only:
+                    record("service_action_policy", intent=intent, reason="read_only")
                     events.append(message("В этом режиме можно проверить данные. Изменение услуг пока недоступно."))
                 elif service_declined:
+                    record("service_action_policy", intent=intent, reason="declined")
                     events.append(message("Услуги оставлю без изменений."))
                 elif condition_feedback:
+                    record("service_action_policy", intent=intent, reason="condition")
                     events.append(message(condition_feedback))
                 else:
                     queries = [query for verb, query in route.service_queries if verb == intent]
                     for query in queries or [route.service_query or text]:
                         event, outcome = services_for(stand, session, profile, intent, query)
                         events.append(event)
+            elif intent == "service_help":
+                events.append(message(
+                    "В приложении «Мотив» откройте вкладку «Тариф» и внизу найдите подключённые услуги. "
+                    "Выберите нужную подписку или услугу и нажмите «Отключить», если эта кнопка доступна. "
+                    "Услуги можно также проверить в [личном кабинете МОТИВ](https://info.motivtelecom.ru/). "
+                    "Если нужной подписки нет в списке, напишите её название или где вы её оформили — "
+                    "подскажу, где искать отключение."
+                ))
+            elif intent == "operator_contacts":
+                events.append(message("В контакт-центр МОТИВ можно позвонить по номеру 111 с мобильного МОТИВ "
+                                      "или по номеру 8 800 240-00-00."))
             elif intent in {"refund", "operator"}:
-                if not (intent == "operator" and retry_diagnostic) and not handoff_grounded(text, session.previous, intent):
+                authorized = operator_authorized if intent == "operator" else handoff_grounded(text, session.previous, intent)
+                if not authorized:
                     events.append(message(support_clarification(text)))
                     outcomes.append("clarify")
                     continue
@@ -1031,41 +1184,63 @@ async def respond(app, session, revision, authorization, text, trace):
                     if missing_payment and stand.read_only:
                         events.append(message(summary + " Если деньги списались, обратитесь в поддержку с чеком перевода."))
                     else:
+                        reason = "payment_problem" if missing_payment else "diagnostic_retry" if (
+                            intent == "operator" and retry_diagnostic
+                        ) else "grounded_route"
+                        record("handoff_decision", intent=intent, reason=reason)
                         if intent == "operator" and not stand.read_only:
                             question = text
                         events.append(operator(summary, question, profile, intent, checked))
                 outcome = "handoff"
             elif intent == "kb":
                 query = route.kb_query or "настройки APN режим модема"
+                if reverse_tethering and ("режим модема" in query or "tethering" in entities(text)):
+                    record("kb_answer", source="clarification", topic="reverse_tethering")
+                    events.append(message("Вы хотите раздать интернет с компьютера на телефон. Какая система на компьютере?"))
+                    outcomes.append("clarify")
+                    continue
                 tethering = query == "режим модема" or "tethering" in entities(text)
                 trace["followup_kb_topic"] = "режим модема" if tethering else query
+                if verified_topic and (answer := verified_topic_answer(verified_topic, supplemental_query)):
+                    trace["reads"].append("kb/local")
+                    record("kb_answer", source="website", topic=verified_topic)
+                    events.append(message(answer))
+                    outcomes.append("self")
+                    continue
                 if tethering and knowledge is None:
+                    record("kb_lookup", phase="answer", result="builtin_tethering_guide")
                     trace["reads"].append("kb/tethering")
-                    events.append(message(TETHERING_GUIDE))
+                    events.append(message(tethering_answer(text)))
                     outcomes.append("self")
                     continue
                 query_to_stand = supplemental_query["title"] if supplemental_query else query
                 context = {"question": text} if knowledge is not None and len(text) <= 250 else {}
                 trace["reads"].append("kb/search")
+                record("kb_lookup", phase="answer", query_source="local_article_title" if supplemental_query else (
+                    "grounded_topic" if route.kb_query else "default_topic"
+                ))
                 result = await read_stand(app, authorization, "/kb/search", q=query_to_stand, limit=1, **context)
                 articles = result.get("results", [])
                 if articles and articles[0].get("source") == "website":
                     article = articles[0]
+                    record("kb_answer", source="website")
                     answer = article["text"] or "Нашёл справку по теме на сайте МОТИВ."
                     if tethering:
-                        answer = TETHERING_GUIDE
-                    answer += f"\n\n[Источник: сайт МОТИВ]({article['url']})"
+                        answer = tethering_answer(text)
+                    answer += source_link(article)
                     events.append(message(answer + related_knowledge(article)))
                 elif tethering:
+                    record("kb_answer", source="builtin_tethering_guide")
                     supplement = result.get("supplement")
-                    answer = TETHERING_GUIDE
+                    answer = tethering_answer(text)
                     if supplemental_query and supplement and supplement.get("direct_match") and (
                         supplement["url"] == supplemental_query["url"]
                     ):
-                        answer += f"\n\n[Источник: сайт МОТИВ]({supplement['url']})"
+                        answer += source_link(supplement)
                         answer += related_knowledge(supplement)
                     events.append(message(answer))
                 elif articles and articles[0].get("text"):
+                    record("kb_answer", source="stand")
                     answer = articles[0]["text"]
                     if supplement := result.get("supplement"):
                         if supplement.get("direct_match") and supplement.get("text"):
@@ -1076,15 +1251,20 @@ async def respond(app, session, revision, authorization, text, trace):
                         answer += " В доступной справке нет подтверждённой стоимости для вашей поездки."
                     events.append(message(answer))
                 else:
-                    events.append(operator("В базе знаний нет подтверждённого ответа.", "Справка по услугам",
-                                           None, intent, ["база знаний"]))
-                    outcome = "handoff"
+                    if operator_preference is False:
+                        events.append(message("В базе знаний нет подтверждённого ответа. Какую услугу или настройку уточнить?"))
+                        outcome = "clarify"
+                    else:
+                        record("handoff_decision", intent=intent, reason="kb_no_confirmed_answer")
+                        events.append(operator("В базе знаний нет подтверждённого ответа.", "Справка по услугам",
+                                               None, intent, ["база знаний"]))
+                        outcome = "handoff"
             elif intent == "off_topic":
                 events.append(message("Я помогаю с услугами Мотива: тарифом, связью и списаниями."))
                 outcome = "off_topic"
             else:
                 target = parameters.get("clarify", {}).get("target")
-                if ambiguous_fault(text, session.previous) or re.search(
+                if selection == "support_update" or ambiguous_fault(text, session.previous) or re.search(
                     r"ничего|все\s+(?:не работает|сломал)", normalized(text)
                 ):
                     clarification = "Что именно не работает — мобильный интернет, звонки или приложение?"
@@ -1099,9 +1279,14 @@ async def respond(app, session, revision, authorization, text, trace):
         except IncompleteBilling:
             if intent in CHECK_LABELS:
                 checked_facts[intent] = f"Недостаточно данных, чтобы проверить {CHECK_LABELS[intent]}."
-            events.append(operator("Для ответа не хватает данных в профиле.", "Проверка данных абонента",
-                                   profile, intent, ["профиль абонента"]))
-            outcome = "handoff"
+            if operator_preference is False:
+                events.append(message(checked_facts.get(intent, "Для ответа не хватает данных в профиле.")))
+                outcome = "clarify"
+            else:
+                record("handoff_decision", intent=intent, reason="incomplete_profile")
+                events.append(operator("Для ответа не хватает данных в профиле.", "Проверка данных абонента",
+                                       profile, intent, ["профиль абонента"]))
+                outcome = "handoff"
         outcomes.append(outcome)
 
     if route.unresolved and events and "clarify" not in intents and "clarify" not in outcomes:
@@ -1110,6 +1295,7 @@ async def respond(app, session, revision, authorization, text, trace):
     if session.revision == revision:
         unresolved = "clarify" in outcomes
         session.unresolved_turns = session.unresolved_turns + 1 if unresolved else 0
+        record("clarification_counter", count=session.unresolved_turns, reason="clarify_outcome" if unresolved else "resolved")
         if unresolved and not private_for_model(text):
             session.pending_request = text[:1500]
         elif unresolved and re.search(r"\b(?:vpn|впн)\b", normalized(text)) and re.search(
@@ -1119,11 +1305,13 @@ async def respond(app, session, revision, authorization, text, trace):
         else:
             session.pending_request = ""
         if unresolved and session.unresolved_turns >= 3:
-            events.append(operator(
-                "После трёх попыток уточнения обращение осталось нерешённым. " + text[:500],
-                "Помощь с неуточнённым обращением", profile, "operator", list(checked_facts.values()),
-            ))
-            outcomes.append("handoff")
+            if operator_preference is not False:
+                record("handoff_decision", intent="operator", reason="clarification_limit")
+                events.append(operator(
+                    "После трёх попыток уточнения обращение осталось нерешённым. " + text[:500],
+                    "Помощь с неуточнённым обращением", profile, "operator", list(checked_facts.values()),
+                ))
+                outcomes.append("handoff")
             session.unresolved_turns = 0
             session.pending_request = ""
     handoffs = []
@@ -1146,7 +1334,8 @@ async def respond(app, session, revision, authorization, text, trace):
     if session.revision == revision and any(intent not in {"clarify", "off_topic"} for intent in intents):
         session.support_facts.update(checked_facts)
         session.previous = tuple(intent for intent in intents if intent not in {"clarify", "off_topic"})
-        session.previous_kb = route.kb_query if "kb" in intents else ""
+        session.previous_kb = "режим модема" if support_intent == "hotspot_support" else route.kb_query if "kb" in intents else ""
+        session.hotspot_facts = hotspot_facts if support_intent == "hotspot_support" else HotspotFacts()
         if diagnostic_step or session.previous_kb != "настройки APN режим модема":
             session.diagnostic_step = diagnostic_step
     offers = set()
@@ -1241,14 +1430,16 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             result["model"] = official_model.status()
         if trial is not None:
             result[getattr(trial, "status_key", "deepseek_trial")] = trial.status()
-            if app.state.metrics:
-                trace = app.state.metrics[-1]
-                result["last_chat"] = {
-                    "route": trace.get("route", "guard"), "decision": trace["decision"],
-                    "intents": trace["intents"], "reason": trace["reason"],
-                    "first_status_ms": trace["first_status_ms"], "first_content_ms": trace["first_content_ms"],
-                    "model_errors": [call["error"] for call in trace["calls"] if call["error"]],
-                }
+        if app.state.metrics and (chat_trace or trial is not None):
+            trace = app.state.metrics[-1]
+            result["last_chat"] = {
+                "route": trace.get("route", "guard"), "decision": trace["decision"],
+                "intents": trace["intents"], "reason": trace["reason"],
+                "first_status_ms": trace["first_status_ms"], "first_content_ms": trace["first_content_ms"],
+                "model_errors": [call["error"] for call in trace["calls"] if call["error"]],
+            }
+            if chat_trace:
+                result["last_chat"]["trace"] = trace["diagnostics"]
         return result
 
     def checked_session(authorization):
@@ -1269,6 +1460,7 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
         revision = session.revision
         start = perf_counter()
         trace = {"intents": [], "outcomes": [], "reason": None, "calls": [], "retries": 0, "reads": []}
+        steps = [] if chat_trace else None
 
         def encode(event):
             return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -1278,8 +1470,13 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             yield encode({"type": "status", "label": "Проверяю запрос…"})
             try:
                 if stand.session(authorization) is session and session.revision == revision:
-                    with model_subscriber(session.number):
-                        events = await respond(app, session, revision, authorization, body.message.strip(), trace)
+                    with collect_steps(steps):
+                        try:
+                            with model_subscriber(session.number):
+                                events = await respond(app, session, revision, authorization, body.message.strip(), trace)
+                        except ProfileUnavailable:
+                            record("handoff_decision", reason="stand_read_failed")
+                            raise
                 else:
                     events = []
             except ProfileUnavailable:
@@ -1313,6 +1510,13 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             trace["total_ms"] = (perf_counter() - start) * 1000
             trace["decision"] = next((name for name in ("blocked", "handoff", "clarify", "self", "off_topic")
                                       if name in trace["outcomes"]), "clarify")
+            if steps is not None:
+                trace["diagnostics"] = {
+                    "id": secrets.token_hex(8), "steps": steps, "route": trace.get("route", "guard"),
+                    "intents": trace["intents"], "decision": trace["decision"], "diagnosis": trace["reason"],
+                    "events": [event["type"] for event in events],
+                    "buttons": [button["kind"] for event in events for button in event.get("buttons", ())],
+                }
             app.state.metrics.append(trace)
             # История обращений — побочная запись, на ответ чата не влияет.
             try:
@@ -1330,13 +1534,9 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                 # Исключение SQL может содержать параметры запроса с личными данными.
                 logging.getLogger("uvicorn.error").error("appeals_record_failed")
             if chat_trace:
-                details = {key: trace[key] for key in ("route", "classified_intents", "intents", "reason",
-                           "calls", "reads", "decision") if key in trace}
-                details["events"] = [event["type"] for event in events]
-                details["card_fields"] = [
-                    row["label"] for event in events if event["type"] == "card" for row in event["rows"]
-                ]
-                logging.getLogger("uvicorn.error").info("motiv_chat_trace %s", json.dumps(details, ensure_ascii=False))
+                logging.getLogger("uvicorn.error").info(
+                    "motiv_chat_trace %s", json.dumps(trace["diagnostics"], ensure_ascii=False)
+                )
 
         async def stream():
             if session.number in limits.active_chat:

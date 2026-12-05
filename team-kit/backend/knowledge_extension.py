@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .chat_diagnostics import record
+
 
 SITE_DATA = Path(__file__).with_name("data") / "motiv_site_kb.jsonl"
 SVERDLOVSK = "свердловская область"
@@ -55,6 +57,46 @@ RELATIONS = (
 ENTITY_PATTERNS = {name: re.compile(pattern) for name, pattern in ENTITY_PATTERNS.items()}
 SPECIFIC = frozenset({"tethering", "allowlist", "porting"})
 
+KB_TOPICS = {
+    "tethering": ("режим модема", "Как я могу настроить телефон в качестве модема?"),
+    "rollover": ("перенос остатков", "Услуга « Перенос остатков »"),
+    "international_call": ("доступ к международной связи", "Услуга « Доступ к международной связи »"),
+    "roaming_call": ("что такое роуминг", "Что такое Роуминг?"),
+}
+_PHONE = r"(?:телефон\w*|смартфон\w*|мобильник\w*|мобил(?:а|ы|е|у|ой)|айфон\w*|iphone)"
+_CLIENT = r"(?:ноут\w*|лэптоп\w*|компьютер\w*|комп(?:а|е|у|ом|ы)?|планшет\w*|пк)"
+_PHONE_SOURCE = re.compile(rf"\b(?:с|со|от|через)\s+(?:(?:сво\w*|мо\w*)\s+)?{_PHONE}\b")
+_REVERSE_TETHER = re.compile(rf"\b(?:с|со|от|через)\s+{_CLIENT}\b[^.!?]{{0,55}}\b(?:на|для)\s+{_PHONE}\b")
+_NETWORK = re.compile(r"\b(?:интернет\w*|инет\w*|сет[ьи]|вай[ -]?фа[йяюе]|wi[ -]?fi|точк\w* доступа)\b")
+_WEB_ACCESS = re.compile(r"\b(?:открыва\w*|открыть|заход\w*|зайти|груз\w*)\b[^.!?]{0,20}\bсайт\w*\b")
+_FILE_TRANSFER = re.compile(r"\b(?:фото\w*|файл\w*|видео\w*|снимк\w*)\b")
+_PACK = re.compile(r"(?<!\w)(?:гиг\w*|гб|gb|трафик\w*|минут\w*|смс|sms)\b")
+_UNUSED = re.compile(r"\b(?:остат\w*|остал\w*|оставш\w*|неиспольз\w*|не\s+(?:потрат|израсход|использ)\w*)\b")
+_CYCLE = re.compile(r"\b(?:следующ\w*|нов\w*|конц\w*)\s+(?:(?:расчетн\w*|оплатн\w*)\s+)?(?:месяц\w*|период\w*)\b")
+_CARRY = re.compile(r"\b(?:перен[ео]\w*|перейд\w*|переки\w*|сгор\w*|пропад\w*|сохран\w*|обнул\w*)\b")
+_ROLLOVER_TITLE = re.compile(r"\bперенос\w*\s+остат\w*\b")
+_OTHER_TRANSFER = re.compile(
+    r"\b(?:подел(?:ить|юсь|иться)\w*|подар\w*|другу|другому|между\s+номерами)\b"
+    r"|\bна\s+(?:(?:свой|свою)\s+)?(?:друг\w*|втор\w*|еще\s+один)\s+(?:номер\w*|сим\w*|sim)\b"
+    r"|\b(?:смен\w*|меня\w*|поменя\w*|перехо\w*|перей(?:ти|ду|дем))[^.!?]{0,20}\bтариф\w*\b"
+)
+_CALL = re.compile(r"\b(?:звон\w*|позвон\w*|поговор\w*|вызов\w*|набира\w*)\b")
+_AT_HOME = re.compile(r"\b(?:из\s+россии|в\s+россии|из\s+рф|в\s+рф)\b")
+_FROM_RUSSIA = re.compile(
+    r"\b(?:из\s+(?:россии|рф)|(?:я|мы|нахожусь|находимся)\s+(?:сейчас\s+)?в\s+(?:россии|рф))\b"
+)
+_FOREIGN_DESTINATION = re.compile(r"\b(?:за\s+(?:границ\w*|рубеж\w*)|в\s+другую\s+страну|иностранн\w*\s+номер\w*)\b")
+_DOMESTIC_NUMBER = re.compile(
+    r"\b(?:на|по)\s+(?:(?:его|ее|их|свой)\s+)?"
+    r"(?:российск\w*\s+номер\w*|номер\w*\s+(?:мотив|российск\w*\s+оператор\w*))\b"
+)
+_ABROAD = re.compile(
+    r"\b(?:из-за\s+границы|из\s+другой\s+страны|в\s+международн\w*\s+роуминг\w*"
+    r"|(?:в|во\s+время)\s+поездк\w*\s+за\s+границ\w*)\b"
+    r"|\b(?:я|мы|нахож\w*|буду|будем)\s+(?:сейчас\s+)?(?:за\s+границей|за\s+рубежом|в\s+другой\s+стране"
+    r"|в\s+зарубежн\w*\s+поездк\w*)\b"
+)
+
 # Справка производителей описывает настройки устройства. Условия тарифа
 # и доступность раздачи на конкретном номере проверяются отдельно.
 TETHERING_GUIDE = (
@@ -65,6 +107,26 @@ TETHERING_GUIDE = (
     "[Справка Apple](https://support.apple.com/ru-ru/111785)\n\n"
     "На втором устройстве выберите сеть телефона в списке Wi-Fi и введите пароль точки доступа."
 )
+_TOPIC_GUIDES = {
+    "rollover": (
+        "По справке МОТИВ в Свердловской области неиспользованные минуты, интернет и SMS могут перейти "
+        "на следующий расчётный период при своевременном списании абонплаты. Это зависит от тарифа и опций. "
+        "На совместимых тарифах отдельной платы за перенос нет. "
+        "Переносится не больше объёма основного пакета. Уже перенесённые остатки при очередном списании сгорают. "
+        "Например, для «Своего тарифа» с опцией безлимитного интернета остаток интернет-пакета не переносится. "
+        "По статье нельзя подтвердить перенос именно на вашем номере."
+    ),
+    "international_call": (
+        "Звонок из России на зарубежный номер относится к международной связи. "
+        "Стоимость этого звонка по найденной статье подтвердить нельзя. "
+        "Для проверки понадобятся страна назначения и ваш тариф."
+    ),
+    "roaming_call": (
+        "Если вы звоните из-за границы с SIM-карты МОТИВ, действуют условия роуминга. "
+        "Стоимость этого звонка по найденной статье подтвердить нельзя. "
+        "Для проверки понадобятся страна пребывания, направление звонка и ваш тариф."
+    ),
+}
 
 
 def entities(text):
@@ -77,6 +139,69 @@ def words(text):
     return frozenset(term[:5] if term.isalpha() else term
                      for term in terms if (len(term) >= 3 or term in {"2g", "3g", "4g", "5g"})
                      and term not in STOP)
+
+
+def kb_title(text):
+    return tuple(re.findall(r"[a-zа-я0-9]+", text.casefold().replace("ё", "е")))
+
+
+def different_transfer_requested(query):
+    text = query.casefold().replace("ё", "е")
+    has_leftovers = _ROLLOVER_TITLE.search(text) or (
+        _PACK.search(text) and (_UNUSED.search(text) or _CARRY.search(text))
+    )
+    return bool(_OTHER_TRANSFER.search(text) and has_leftovers)
+
+
+def kb_topic(query):
+    """Find a specific topic using the meaning of the whole request."""
+    text = query.casefold().replace("ё", "е")
+    if _CALL.search(text):
+        if _FROM_RUSSIA.search(text) and _DOMESTIC_NUMBER.search(text):
+            return None
+        if _ABROAD.search(text) and not _FROM_RUSSIA.search(text):
+            return "roaming_call"
+        if _AT_HOME.search(text) and _FOREIGN_DESTINATION.search(text) and not _DOMESTIC_NUMBER.search(text):
+            return "international_call"
+    if not _REVERSE_TETHER.search(text) and (
+        "tethering" in entities(text)
+        or (
+            (_NETWORK.search(text) or _WEB_ACCESS.search(text))
+            and _PHONE_SOURCE.search(text) and re.search(rf"\b{_CLIENT}\b", text)
+            and not _FILE_TRANSFER.search(text)
+        )
+    ):
+        return "tethering"
+    if not different_transfer_requested(text) and (
+        _ROLLOVER_TITLE.search(text)
+        or (_PACK.search(text) and (
+            (_UNUSED.search(text) and (_CYCLE.search(text) or _CARRY.search(text)))
+            or (_CYCLE.search(text) and _CARRY.search(text))
+        ))
+    ):
+        return "rollover"
+    return None
+
+
+def reverse_tethering_requested(query):
+    return bool(_REVERSE_TETHER.search(query.casefold().replace("ё", "е")))
+
+
+def tethering_answer(query):
+    if re.search(r"\b(?:сколько|цен\w*|стоим\w*|стоит|платн\w*|доступн\w*|огранич\w*)\b", query.casefold()):
+        return TETHERING_GUIDE + "\n\nПо этой справке нельзя подтвердить стоимость или доступность раздачи на вашем тарифе."
+    return TETHERING_GUIDE
+
+
+def verified_topic_answer(topic, article):
+    guide = _TOPIC_GUIDES.get(topic)
+    if guide:
+        return guide + source_link(article)
+    return None
+
+
+def source_link(article):
+    return f"\n\n[Источник: сайт МОТИВ]({article['url']})"
 
 
 def trusted_url(value):
@@ -143,44 +268,88 @@ class KnowledgeExtension:
                 self.term_articles[term].add(article.id)
 
     def search(self, query, region, *, precise=False, upstream=()):
+        return next(iter(self.search_top(query, region, limit=1, precise=precise, upstream=upstream)), None)
+
+    def search_top(self, query, region, *, limit=3, precise=False, upstream=(), rewrite=True):
+        if limit < 1:
+            return []
         if region != SVERDLOVSK:
-            return None
+            record("local_kb_result", precise=precise, result="unsupported_region")
+            return []
+        if rewrite and different_transfer_requested(query):
+            record("local_kb_result", precise=precise, result="different_transfer")
+            return []
         terms = words(query)
         if not terms:
-            return None
-        anchors = entities(query)
+            record("local_kb_result", precise=precise, result="no_search_terms")
+            return []
         product_codes = {term for term in terms if not term.isalpha() and not term.isdecimal() and term != "4g"}
+        topic = kb_topic(query) if rewrite and not product_codes - {"2g", "3g", "5g"} else None
+        anchors = entities(query)
+        target_title = None
+        excluded_titles = set()
+        if topic:
+            short_query, title = KB_TOPICS[topic]
+            terms = words(short_query)
+            anchors |= entities(short_query)
+            product_codes = set()
+            target_title = kb_title(title)
+        if rewrite:
+            normalized = query.casefold().replace("ё", "е")
+            if _REVERSE_TETHER.search(normalized):
+                excluded_titles.add(kb_title(KB_TOPICS["tethering"][1]))
         upstream_titles = {words(item["title"]) for item in upstream if isinstance(item.get("title"), str)}
+        upstream_full_titles = {kb_title(item["title"]) for item in upstream if isinstance(item.get("title"), str)}
         upstream_text = {" ".join(item["text"].split()).casefold() for item in upstream
                          if isinstance(item.get("text"), str)}
         seeded_ids = set().union(*(self.entity_articles.get(entity, ()) for entity in anchors))
         lexical_ids = set().union(*(self.term_articles.get(term, ()) for term in terms))
+        candidate_ids = seeded_ids | lexical_ids
         choices = []
-        for article_id in seeded_ids | lexical_ids:
+        for article_id in candidate_ids:
             article = self.articles[article_id]
+            full_title = kb_title(article.title)
+            if full_title in excluded_titles or (target_title and full_title != target_title):
+                continue
             matched = terms & article.title_words
             matched_entities = anchors & self.article_entities[article_id]
             if not product_codes.issubset(matched):
                 continue
-            if article.title_words in upstream_titles or " ".join(article.text.split()).casefold() in upstream_text:
+            title_in_upstream = full_title in upstream_full_titles if target_title else article.title_words in upstream_titles
+            if title_in_upstream or " ".join(article.text.split()).casefold() in upstream_text:
                 continue
             coverage = len(matched) / len(terms)
             lexical = bool(matched) and coverage >= 0.5 and (not precise or len(matched) >= 2)
             semantic = bool(matched_entities & SPECIFIC) or len(matched_entities) >= 2
-            if not (lexical or semantic):
+            if not (lexical or semantic or target_title):
                 continue
             score = (4 * len(matched) + coverage + len(terms & article.body_words) / len(terms)
                      + 3 * len(matched_entities) + 6 * len(matched_entities & SPECIFIC))
             choices.append((score, article))
         if not choices:
-            return None
-        score, article = max(choices, key=lambda match: (match[0], match[1].id))
-        result = article.result(score)
-        if not product_codes:
-            related = self.related_sources(article, anchors, upstream_titles, upstream_text)
-            if related:
-                result["related"] = related
-        return result
+            record("local_kb_result", precise=precise, result="no_match", concepts=sorted(anchors),
+                   candidates=len(candidate_ids), eligible=0, topic=topic)
+            return []
+        ranked = sorted(choices, key=lambda match: (match[0], match[1].id), reverse=True)
+        related_anchors = anchors - {"mobile_internet"} if topic == "tethering" else anchors
+        results = []
+        seen = set()
+        for score, article in ranked:
+            key = (article.url, kb_title(article.title))
+            if key in seen:
+                continue
+            seen.add(key)
+            result = article.result(score)
+            if not product_codes:
+                related = self.related_sources(article, related_anchors, upstream_titles, upstream_text)
+                if related:
+                    result["related"] = related
+            results.append(result)
+            if len(results) >= limit:
+                break
+        record("local_kb_result", precise=precise, result="match", concepts=sorted(anchors),
+               candidates=len(candidate_ids), eligible=len(choices), topic=topic, article_id=results[0]["article_id"])
+        return results
 
     def related_sources(self, article, anchors, upstream_titles, upstream_text):
         primary = self.article_entities[article.id]

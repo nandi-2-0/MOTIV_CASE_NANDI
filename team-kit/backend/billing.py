@@ -6,6 +6,8 @@ from decimal import Decimal, InvalidOperation
 import re
 from typing import TypeVar
 
+from .chat_diagnostics import record
+
 MOBILE_DATA = 1244
 RESTRICTED_DATA = 2027
 COOLDOWN = frozenset({2207, 2208})
@@ -303,15 +305,21 @@ def _required(value: T | None) -> T:
 
 
 def diagnose(profile: Profile) -> Diagnosis:
+    record("profile_fields", intent="diagnose", fields=["region_restricted"])
     if _required(profile.region_restricted):
         return Diagnosis(1)
+    record("profile_fields", intent="diagnose", fields=["active_service_ids"])
     active = _required(profile.active_service_ids)
     if active & COOLDOWN:
         return Diagnosis(2)
+    record("profile_fields", intent="diagnose", fields=["packs.data"])
     if _required(profile.packs.get("ГБ")) == 0:
+        record("profile_fields", intent="diagnose", fields=["charge_status"])
         if _required(profile.charge_status) == 3:
+            record("profile_fields", intent="diagnose", fields=["fee", "balance"])
             return Diagnosis(3, _required(profile.fee) - _required(profile.balance) + 1)
         return Diagnosis(4)
+    record("profile_fields", intent="diagnose", fields=["balance"])
     balance = _required(profile.balance)
     if balance < 0:
         return Diagnosis(5, -balance + 1000)

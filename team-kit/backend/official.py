@@ -11,8 +11,10 @@ from urllib.parse import quote, urlsplit
 import httpx
 from fastapi import FastAPI, Request
 
+from .chat_diagnostics import record
 from .demo import SESSION_TOKEN, Session, Sessions, error
 from .security import contains_secret, security_text
+from .support_continuity import HotspotFacts
 
 
 STAND_URL = "https://hackathon.motivtelecom.ru"
@@ -155,8 +157,14 @@ class OfficialStand(Sessions):
         if path not in {"/profile", "/kb/search"}:
             raise ValueError("Недопустимый метод официального стенда")
         query_for_website = params.pop("question", "") or params.get("q", "")
+        if path == "/kb/search":
+            record("upstream_kb", result="started")
         payload = await self.request("GET", path, params=params,
                                      headers={"Authorization": f"Bearer {session.stand_access_token}"})
+        if path == "/kb/search":
+            rows = payload.get("results")
+            record("upstream_kb", result="ok" if isinstance(rows, list) else "invalid_shape",
+                   returned=len(rows) if isinstance(rows, list) else None)
         if path == "/profile":
             if profile_number(payload) != session.number:
                 raise StandError(502, 0, READ_ERROR)
@@ -297,6 +305,8 @@ def install_official(app: FastAPI, stand: OfficialStand):
             session.queries.pop(query_id, None)
             session.proposals.clear()
             session.previous = ()
+            session.previous_kb = ""
+            session.hotspot_facts = HotspotFacts()
             session.support_facts.clear()
         return result
 

@@ -5,6 +5,7 @@ import os
 
 import httpx
 
+from .chat_diagnostics import record
 from .models import INTENTS, OfflineStrong, ProviderReply
 from .security import SubscriberModelBudget
 
@@ -102,6 +103,7 @@ class DeepSeekTrial(OfflineStrong):
 
         # Резервируем вызов до первого await. Тайм-аут тоже расходует попытку.
         self.attempted += 1
+        record("provider_request", provider=MODEL, transport="mock" if self.transport is not None else "network")
         data = {
             "model": MODEL, "thinking": {"type": "disabled"},
             "max_tokens": self.output_limit, "temperature": 0.1,

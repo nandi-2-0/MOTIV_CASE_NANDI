@@ -1,5 +1,7 @@
 import json
+import os
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -22,6 +24,43 @@ def mocked_response(payload):
 
 
 class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
+    async def test_optional_chat_trace_records_decisions_without_customer_data(self):
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
+            lambda request: mocked_response(classification("balance"))
+        ))
+        with patch.dict(os.environ, {"MOTIV_DIAGNOSTICS_TOKEN": "trace-monitor", "MOTIV_DATABASE_URL": ""}):
+            app = create_app(demo=True, trial=trial, chat_trace=True)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
+            headers = await login(client, "9000000008")
+            diagnostics = {"Authorization": "Bearer trace-monitor"}
+            text = "Сколько у меня кэша?"
+            with self.assertLogs("uvicorn.error", level="INFO") as logs:
+                events = decode_events(await client.post("/chat", headers=headers, json={"message": text}))
+            self.assertEqual((await client.get("/internal/status", headers=headers)).status_code, 401)
+            status = await client.get("/internal/status", headers=diagnostics)
+            trace = status.json()["last_chat"]["trace"]
+            detail = json.loads(logs.records[0].getMessage().split(" ", 1)[1])
+            self.assertEqual(trace, detail)
+            steps = {step["stage"]: step for step in trace["steps"]}
+            self.assertEqual(steps["provider_request"]["transport"], "mock")
+            self.assertEqual(steps["model_result"]["intents"], ["balance"])
+            self.assertEqual(steps["profile_card"]["labels"], ["Баланс"])
+            self.assertEqual(trace["intents"], ["balance"])
+            self.assertEqual(trial.attempted, 1)
+            value = next(event["rows"][0]["value"] for event in events if event["type"] == "card")
+            for private in (text, value, headers["Authorization"].split()[-1], "synthetic-test-key", "9000000008"):
+                self.assertNotIn(private, logs.records[0].getMessage())
+
+            with self.assertLogs("uvicorn.error", level="INFO") as logs:
+                await client.post("/chat", headers=headers, json={"message": "Мой SMS-код 876345"})
+            detail = json.loads(logs.records[0].getMessage().split(" ", 1)[1])
+            self.assertTrue(next(step for step in detail["steps"] if step["stage"] == "router_input")[
+                "offline_for_privacy"
+            ])
+            self.assertFalse(any(step["stage"] == "provider_request" for step in detail["steps"]))
+            self.assertNotIn("876345", logs.records[0].getMessage())
+            self.assertEqual(trial.attempted, 1)
+
     async def test_grounded_read_parameters_filter_debits_and_preserve_both_units(self):
         def provider(request):
             user = json.loads(json.loads(request.content)["messages"][1]["content"])

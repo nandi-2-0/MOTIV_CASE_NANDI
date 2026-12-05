@@ -15,7 +15,6 @@ services:
       MOTIV_DEMO: "0"
       MOTIV_OFFICIAL_READ: "1"
       MOTIV_OFFICIAL_MODEL: ${MOTIV_OFFICIAL_MODEL:-deepseek}
-      MOTIV_CHAT_TRACE: ${MOTIV_CHAT_TRACE:-0}
     secrets:
       - motiv_stand
       - deepseek_api_key
