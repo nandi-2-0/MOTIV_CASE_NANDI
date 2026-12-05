@@ -1,0 +1,7 @@
+# Корень Python-кода стенда для deslop-please.
+# Импорты идут отсюда: пакет backend и модуль evaluate.
+# Без этого файла линтер поднимается к пустому package.json в корне репозитория
+# и не видит бэкенд.
+[project]
+name = "motiv-stand"
+version = "0.0.0"
