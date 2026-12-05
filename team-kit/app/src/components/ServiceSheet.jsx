@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { getProfile, checkService, confirmService, phoneUrl } from '../stand';
+import React, { useEffect, useRef, useState } from 'react';
+import { getProfile, getToken, checkService, confirmService, phoneUrl } from '../stand';
 
 // Подтверждение действия с услугой: цена и условия → нажатие абонента → SMS-код → готово.
 // Это единственное место, где приложение меняет услуги на стенде. Агент сюда не ходит:
@@ -11,6 +11,8 @@ export default function ServiceSheet({ button, onDone, onClose }) {
   const [query, setQuery] = useState(null);
   const [code, setCode] = useState('');
   const [error, setError] = useState('');
+  const token = useRef(getToken());
+  const pending = useRef(false);
 
   useEffect(() => {
     getProfile()
@@ -30,10 +32,12 @@ export default function ServiceSheet({ button, onDone, onClose }) {
   const verb = action === 'deactivate' ? 'Отключить' : 'Подключить';
 
   const send = async () => {
+    if (pending.current || token.current !== getToken()) return;
+    pending.current = true;
     setError('');
     setStep('sending');
     try {
-      const r = await checkService(item.id, action);
+      const r = await checkService(item.id, action, button.proposal_id);
       setQuery(r);
       setCode('');
       setStep('code');
@@ -41,10 +45,14 @@ export default function ServiceSheet({ button, onDone, onClose }) {
       const extra = e.body && e.body.required_rub ? ` Нужно ${e.body.required_rub} ₽, на балансе ${e.body.balance_rub} ₽.` : '';
       setError(e.message + extra);
       setStep('confirm');
+    } finally {
+      pending.current = false;
     }
   };
 
   const confirm = async () => {
+    if (pending.current || step !== 'code' || code.length !== 6 || token.current !== getToken()) return;
+    pending.current = true;
     setError('');
     setStep('confirming');
     try {
@@ -52,8 +60,14 @@ export default function ServiceSheet({ button, onDone, onClose }) {
       onDone(r);
     } catch (e) {
       setError(e.message);
-      // Код истёк, попытки кончились, запрос не найден — нужен новый код.
-      setStep([10210, 10211, 10212].includes(e.code) ? 'confirm' : 'code');
+      if (e.code === 10213) {
+        setStep('code');
+      } else {
+        setError('Проверьте состояние услуги и при необходимости запросите её в чате заново.');
+        onDone(null);
+      }
+    } finally {
+      pending.current = false;
     }
   };
 

@@ -1,0 +1,18 @@
+services:
+  app:
+    ports: !override
+      - "127.0.0.1:3002:80"
+
+  agent:
+    ports: !reset []
+    environment:
+      MOTIV_GIGACHAT_TEST: "1"
+    secrets:
+      - gigachat_api_key
+      - gigachat_ca
+
+secrets:
+  gigachat_api_key:
+    file: ./.secrets/gigachat_api_key
+  gigachat_ca:
+    file: ./.secrets/gigachat_ca.pem

@@ -24,10 +24,16 @@ export default function App() {
   const [highlightServices, setHighlightServices] = useState(false);
 
   const loadProfile = useCallback(() => {
+    const session = getSession();
     setProfileError('');
     return getProfile()
-      .then((p) => { setProfile(p); return p; })
+      .then((p) => {
+        if (session?.msisdn !== getSession()?.msisdn || !getSession()) return null;
+        setProfile(p);
+        return p;
+      })
       .catch((e) => {
+        if (!getSession() || session?.msisdn !== getSession()?.msisdn) return null;
         if (e.status === 401) { setAuthed(false); return null; }
         setProfileError(e.message);
         return null;
@@ -39,7 +45,12 @@ export default function App() {
     setProfile(null);
     setHint(null);
     loadProfile().then((p) => {
-      if (p) proactiveHint({ profile: p, token: getToken() }).then(setHint).catch(() => {});
+      if (p) {
+        const token = getToken();
+        proactiveHint({ profile: p, token }).then((next) => {
+          if (token === getToken()) setHint(next);
+        }).catch(() => {});
+      }
     });
   }, [authed, loadProfile]);
 
@@ -53,7 +64,14 @@ export default function App() {
   }, [authed, loadProfile]);
 
   const goChat = (text = null, from = 'home') => { setSeed(text); setPrev(from); setScreen('chat'); };
-  const logout = () => { setAuthed(false); setProfile(null); setScreen('home'); };
+  const logout = () => {
+    setAuthed(false);
+    setProfile(null);
+    setHint(null);
+    setSeed(null);
+    setTopUp(false);
+    setScreen('home');
+  };
 
   useEffect(() => {
     if (screen !== 'chat') return undefined;
@@ -86,7 +104,7 @@ export default function App() {
                 profile={profile}
                 onOpenChat={() => goChat(null, 'support')}
                 onTopUp={() => { setScreen('home'); setTopUp(true); }}
-                onOpenServices={() => { setHighlightServices(true); setScreen('home'); }}
+                onSuggestChat={(text) => goChat(text, 'support')}
               />
               <TabBar active="support" onNavigate={setScreen} />
             </>

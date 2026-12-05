@@ -1,0 +1,66 @@
+name: Проверка модели МОТИВ
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: Модель для проверки на синтетическом профиле
+        type: choice
+        options:
+          - gigachat
+          - deepseek
+        default: gigachat
+
+permissions:
+  contents: read
+
+concurrency: motiv-model-smoke
+
+jobs:
+  smoke:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: team-kit
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Подготовить GigaChat
+        if: inputs.provider == 'gigachat'
+        shell: bash
+        env:
+          GIGACHAT_API_KEY: ${{ secrets.GIGACHAT_API_KEY }}
+        run: |
+          umask 077
+          mkdir -p .secrets
+          test -n "$GIGACHAT_API_KEY"
+          printf '%s' "$GIGACHAT_API_KEY" > .secrets/gigachat_api_key
+          curl --fail --silent --show-error --max-time 25 \
+            https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
+            -o .secrets/gigachat_ca.pem
+      - name: Подготовить DeepSeek
+        if: inputs.provider == 'deepseek'
+        shell: bash
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          umask 077
+          mkdir -p .secrets
+          test -n "$DEEPSEEK_API_KEY"
+          printf '%s' "$DEEPSEEK_API_KEY" > .secrets/deepseek_api_key
+      - name: Собрать стенд и проверить один запрос
+        shell: bash
+        env:
+          PROVIDER: ${{ inputs.provider }}
+        run: |
+          docker compose -f docker-compose.yml -f "compose.$PROVIDER.yml" up --build -d
+          python3 tests/smoke_provider.py "$PROVIDER"
+      - name: Остановить тестовый стенд
+        if: always()
+        shell: bash
+        env:
+          PROVIDER: ${{ inputs.provider }}
+        run: docker compose -f docker-compose.yml -f "compose.$PROVIDER.yml" down

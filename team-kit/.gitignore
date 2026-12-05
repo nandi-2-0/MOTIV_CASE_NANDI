@@ -1,1 +1,6 @@
 .env
+.secrets/
+__pycache__/
+.venv/
+app/node_modules/
+app/build/

@@ -15,6 +15,13 @@ import {
 const SOON_DAYS = 3;
 const ACCENT = '#f37021';
 
+export const SUPPORT_QUERIES = {
+  services: 'Какие услуги подключены к моему номеру?',
+  internet: 'У меня возникли проблемы с мобильным интернетом. Помогите разобраться',
+  shortfall: 'Почему мне не хватает средств для списания по тарифу?',
+  tariff: 'Хочу сменить тариф',
+};
+
 const money = (x) =>
   Number(x).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
@@ -72,7 +79,7 @@ const iconProps = {
   'aria-hidden': true,
 };
 
-export default function SupportScreen({ profile, onOpenChat, onTopUp, onOpenServices }) {
+export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestChat }) {
   const shortfall = shortfallInfo(profile);
   const services = (profile?.billing?.services?.service || []).filter((s) => !s.is_blocked);
   const servicesCount = services.length;
@@ -115,12 +122,32 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onOpenServ
         <div className="sup-suggest-row">
           <div className="sup-suggest-track">
             {shortfall && (
-              <button type="button" className="sup-chip sup-chip-topup" onClick={onTopUp}>
+              <div
+                className="sup-chip sup-chip-topup"
+                role="button"
+                tabIndex={0}
+                onClick={() => onSuggestChat?.(SUPPORT_QUERIES.shortfall)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSuggestChat?.(SUPPORT_QUERIES.shortfall);
+                  }
+                }}
+              >
                 <div className="sup-chip-text">
                   Не хватает {money(shortfall.need)} ₽ до списания по тарифу
                 </div>
                 <div className="sup-chip-foot">
-                  <span className="sup-chip-btn">Пополнить</span>
+                  <button
+                    type="button"
+                    className="sup-chip-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTopUp?.();
+                    }}
+                  >
+                    Пополнить
+                  </button>
                   <svg
                     className="sup-chip-wallet"
                     width="36"
@@ -136,25 +163,37 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onOpenServ
                     <circle cx="36" cy="30" r="2.2" fill="#fff" />
                   </svg>
                 </div>
-              </button>
+              </div>
             )}
 
-            <button type="button" className="sup-chip" onClick={onOpenServices}>
+            <button
+              type="button"
+              className="sup-chip"
+              onClick={() => onSuggestChat?.(SUPPORT_QUERIES.services)}
+            >
               <div className="sup-chip-text">
                 Проверить {servicesCount} подключенных {servicesWord(servicesCount)}
               </div>
               <FiList className="sup-chip-mark" {...iconProps} />
             </button>
 
-            <div className="sup-chip" aria-hidden="true">
+            <button
+              type="button"
+              className="sup-chip"
+              onClick={() => onSuggestChat?.(SUPPORT_QUERIES.internet)}
+            >
               <div className="sup-chip-text">Проблемы с интернетом</div>
               <FiWifi className="sup-chip-mark" {...iconProps} />
-            </div>
+            </button>
 
-            <div className="sup-chip" aria-hidden="true">
+            <button
+              type="button"
+              className="sup-chip"
+              onClick={() => onSuggestChat?.(SUPPORT_QUERIES.tariff)}
+            >
               <div className="sup-chip-text">Смена тарифа</div>
               <FiRepeat className="sup-chip-mark" {...iconProps} />
-            </div>
+            </button>
           </div>
         </div>
       </div>
@@ -201,7 +240,7 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onOpenServ
 
       <div className="row">
         <div className="row-ic">
-          <FiThumbsUp {...iconProps} /> 
+          <FiThumbsUp {...iconProps} />
         </div>
         <div>
           <div className="row-tt">Поделиться своим мнением</div>
