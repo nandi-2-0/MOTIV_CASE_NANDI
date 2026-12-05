@@ -1,0 +1,30 @@
+name: Deploy dynastyrtf.ru
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "team-kit/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-dynastyrtf
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script_stop: true
+          script: |
+            set -euo pipefail
+            cd /opt/motiv/team-kit
+            export DEPLOY_REF=main
+            bash deploy/deploy.sh
