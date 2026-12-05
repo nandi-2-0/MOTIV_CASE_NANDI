@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import useDictation from '../useDictation';
 import { runAgent } from '../agent';
 import { getToken, handoff, withToken } from '../stand';
 import { IconBack, IconBot, IconSend, IconCopy, IconCheck } from '../icons';
@@ -47,8 +48,6 @@ function resizeDraft(el) {
 export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChanged }) {
   const [messages, setMessages] = useState([]);
   const [draftMessage, setDraftMessage] = useState('');
-  const [listening, setListening] = useState(false);
-  const [voiceError, setVoiceError] = useState('');
   const [busy, setBusy] = useState(false);
   const [waiting, setWaiting] = useState(false);    // ждём первое событие от агента
   const [persona, setPersona] = useState('assistant');
@@ -62,50 +61,9 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
   const chatBodyRef = useRef(null);
   const inputRef = useRef(null);
   const seeded = useRef(false);
-  const recognitionRef = useRef(null);
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-
-  const stopVoice = useCallback(() => {
-    const recognition = recognitionRef.current;
-    recognitionRef.current = null;
-    recognition?.abort();
-  }, []);
-  useEffect(() => stopVoice, [stopVoice]);
-
-  const toggleVoice = () => {
-    if (recognitionRef.current) {
-      recognitionRef.current.stop();
-      return;
-    }
-    if (!SpeechRecognition || !window.isSecureContext) return;
-    const recognition = new SpeechRecognition();
-    recognition.lang = 'ru-RU';
-    recognitionRef.current = recognition;
-    setVoiceError('');
-    recognition.onresult = (event) => {
-      if (recognitionRef.current !== recognition) return;
-      const transcript = event.results[event.resultIndex][0].transcript.trim();
-      if (transcript) setDraftMessage((draft) => [draft.trimEnd(), transcript].filter(Boolean).join(' '));
-    };
-    recognition.onerror = ({ error }) => {
-      if (recognitionRef.current !== recognition) return;
-      setVoiceError(error === 'not-allowed' || error === 'service-not-allowed'
-        ? 'Разрешите доступ к микрофону в браузере.'
-        : 'Не удалось распознать речь. Попробуйте ещё раз.');
-    };
-    recognition.onend = () => {
-      if (recognitionRef.current !== recognition) return;
-      recognitionRef.current = null;
-      setListening(false);
-    };
-    try {
-      recognition.start();
-      setListening(true);
-    } catch {
-      recognitionRef.current = null;
-      setVoiceError('Не удалось запустить микрофон.');
-    }
-  };
+  const { supported, listening, voiceError, stopVoice, toggleVoice } = useDictation((transcript) => {
+    setDraftMessage((draft) => [draft.trimEnd(), transcript].filter(Boolean).join(' '));
+  });
 
   useLayoutEffect(() => { resizeDraft(inputRef.current); }, [draftMessage]);
   useLayoutEffect(() => {
@@ -242,8 +200,6 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
 
   const clear = () => {
     stopVoice();
-    setListening(false);
-    setVoiceError('');
     setMessages([]);
     setPersona('assistant');
     setDraftMessage('');
@@ -351,7 +307,7 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
           placeholder="Задайте свой вопрос"
           aria-label="Текст сообщения"
         />
-        {SpeechRecognition && window.isSecureContext && (
+        {supported && (
           <button type="button" className="voice-btn" onClick={toggleVoice} disabled={busy}
             aria-pressed={listening} aria-label={listening ? 'Остановить запись' : 'Голосовой ввод'}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">

@@ -190,7 +190,7 @@ button { font-family: inherit; }
 .sup-search-ic { width: 20px; height: 20px; flex: 0 0 auto; }
 .sup-search-input {
   flex: 1 1 auto; min-width: 0; background: transparent; border: none; outline: none;
-  color: var(--text); font-size: 14px; font-family: inherit; padding: 0; cursor: default;
+  color: var(--text); font-size: 14px; font-family: inherit; padding: 0;
 }
 .sup-search-input::placeholder { color: var(--muted); }
 .sup-search-mic {
@@ -199,6 +199,13 @@ button { font-family: inherit; }
 }
 .sup-search-mic svg { width: 22px; height: 22px; }
 .sup-search-mic:disabled { color: var(--orange); opacity: 1; }
+.sup-search-mic:not(:disabled) { cursor: pointer; }
+.sup-search-mic[aria-pressed="true"] { color: #fff; }
+.sup-search-results { margin: 0 16px 14px; display: grid; gap: 8px; }
+.sup-search-results details { background: var(--card); padding: 12px; border-radius: 12px; }
+.sup-search-results summary { cursor: pointer; }
+.sup-search-results p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.sup-search-results a { color: var(--orange); }
 
 .sup-suggest { margin: 30px 0 4px; }
 .sup-suggest-tt { padding: 0 20px 15px; font-size: 18px; color: #fff; font-weight: 600; }

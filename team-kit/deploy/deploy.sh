@@ -58,7 +58,7 @@ from backend.gigachat import GigaChatTrial
 async def probe():
     key = Path("/run/secrets/gigachat_api_key").read_text().strip()
     model = GigaChatTrial(key, "/run/secrets/gigachat_ca")
-    async with httpx.AsyncClient(verify=model.ssl_context, timeout=8, trust_env=False) as client:
+    async with httpx.AsyncClient(verify=model.ssl_context, timeout=8, trust_env=False, proxy=model.proxy) as client:
         try:
             await model.authorize(client)
         except httpx.HTTPStatusError as exc:

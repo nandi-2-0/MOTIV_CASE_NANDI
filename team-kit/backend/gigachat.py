@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import ssl
+from pathlib import Path
 from time import time
 from uuid import uuid4
 
@@ -41,6 +42,11 @@ class GigaChatTrial(OfflineStrong):
             raise ValueError("Нужен секрет GigaChat")
         self.credentials = credentials
         self.transport = transport
+        proxy_file = Path("/run/secrets/gigachat_https_proxy")
+        proxy = proxy_file.read_text(encoding="utf-8").strip() if proxy_file.is_file() else ""
+        if proxy and not proxy.startswith("https://"):
+            raise ValueError("Для GigaChat нужен HTTPS-прокси")
+        self.proxy = proxy or None
         self.ssl_context = ssl.create_default_context(cafile=certifi.where())
         if ca_file:
             self.ssl_context.load_verify_locations(cafile=str(ca_file))
@@ -86,6 +92,7 @@ class GigaChatTrial(OfflineStrong):
             try:
                 async with httpx.AsyncClient(
                     transport=self.transport, verify=self.ssl_context, timeout=10, trust_env=False,
+                    proxy=self.proxy,
                 ) as client:
                     token = await self.authorize(client)
                     stage = "chat"

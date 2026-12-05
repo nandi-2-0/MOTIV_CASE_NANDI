@@ -1,4 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
+import useDictation from '../useDictation';
+import { searchKb } from '../stand';
 import {
   FiSearch,
   FiMic,
@@ -83,6 +85,32 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
   const shortfall = shortfallInfo(profile);
   const services = (profile?.billing?.services?.service || []).filter((s) => !s.is_blocked);
   const servicesCount = services.length;
+  const [query, setQuery] = useState('');
+  const [articles, setArticles] = useState(null);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const { supported, listening, voiceError, toggleVoice } = useDictation((transcript) => {
+    setQuery((value) => [value.trimEnd(), transcript].filter(Boolean).join(' '));
+    setArticles(null);
+    setSearchError('');
+  });
+
+  const submitSearch = async (event) => {
+    event.preventDefault();
+    const text = query.trim();
+    if (!text || searching || listening) return;
+    setSearching(true);
+    setSearchError('');
+    setArticles(null);
+    try {
+      const { results = [], supplement } = await searchKb(text);
+      setArticles([...results, ...(supplement ? [supplement] : [])]);
+    } catch {
+      setSearchError('Поиск временно недоступен. Попробуйте ещё раз.');
+    } finally {
+      setSearching(false);
+    }
+  };
 
   return (
     <div className="screen-body">
@@ -90,32 +118,56 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
         <div className="topbar-title">Поддержка</div>
       </div>
 
-      <div className="sup-search" aria-disabled="true">
-        <FiSearch
+      <form className="sup-search" onSubmit={submitSearch}>
+        <button type="submit" className="sup-search-mic" aria-label="Искать"
+          disabled={!query.trim() || searching || listening}>
+          <FiSearch
           className="sup-search-ic"
           size={20}
           color="#9a9a9a"
           strokeWidth={1.8}
           style={{ flexShrink: 0 }}
           aria-hidden="true"
-        />
+          />
+        </button>
         <input
           className="sup-search-input"
           type="search"
           placeholder="Поиск по вопросам, тарифам и услугам..."
-          readOnly
-          tabIndex={-1}
-          aria-label="Поиск (скоро)"
+          value={query}
+          disabled={searching}
+          onChange={(event) => { setQuery(event.target.value); setArticles(null); setSearchError(''); }}
+          aria-label="Поиск по поддержке"
         />
         <button
           type="button"
           className="sup-search-mic"
-          aria-label="Голосовой поиск (скоро)"
-          disabled
+          aria-label={listening ? 'Остановить запись' : 'Голосовой поиск'}
+          aria-pressed={listening}
+          onClick={toggleVoice}
+          disabled={!supported || searching}
         >
           <FiMic size={20} strokeWidth={1.8} style={{ flexShrink: 0 }} aria-hidden="true" />
         </button>
-      </div>
+      </form>
+
+      {(voiceError || searchError || searching) && (
+        <p className="voice-error" role="status">{voiceError || searchError || 'Ищем в базе знаний…'}</p>
+      )}
+      {articles && <section className="sup-search-results" aria-label="Результаты поиска">
+        {articles.length === 0 && <p>По этому запросу ничего не найдено.</p>}
+        {articles.map((article, index) => (
+          <details key={index}>
+            <summary>{article.title || 'Статья базы знаний'}</summary>
+            {article.text && <p>{article.text}</p>}
+            {article.source === 'website' && article.url?.startsWith('https://motivtelecom.ru/') &&
+              <a href={article.url} target="_blank" rel="noreferrer">Читать на сайте Мотива</a>}
+          </details>
+        ))}
+        <button type="button" className="chip quick" onClick={() => onSuggestChat?.(query.trim())}>
+          Спросить ассистента
+        </button>
+      </section>}
 
       <div className="sup-suggest">
         <div className="sup-suggest-tt">Возможно, вы ищете:</div>

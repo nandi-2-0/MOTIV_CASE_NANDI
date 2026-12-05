@@ -29,6 +29,7 @@ jobs:
           MOTIV_STAND_ENV: ${{ secrets.MOTIV_STAND_ENV }}
           GIGACHAT_API_KEY: ${{ secrets.GIGACHAT_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GIGACHAT_HTTPS_PROXY: ${{ secrets.GIGACHAT_HTTPS_PROXY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -45,10 +46,11 @@ jobs:
           printf '%s' "${MOTIV_STAND_ENV:?}" > "$ssh_dir/bundle/motiv_stand.env"
           printf '%s' "${GIGACHAT_API_KEY:?}" > "$ssh_dir/bundle/gigachat_api_key"
           printf '%s' "${DEEPSEEK_API_KEY:?}" > "$ssh_dir/bundle/deepseek_api_key"
+          printf '%s' "$GIGACHAT_HTTPS_PROXY" > "$ssh_dir/bundle/gigachat_https_proxy"
           curl -fsS --proto "=https" --max-time 25 \
             https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
             -o "$ssh_dir/bundle/gigachat_ca.pem"
-          tar -C "$ssh_dir/bundle" -cf - motiv_stand.env gigachat_api_key deepseek_api_key gigachat_ca.pem |
+          tar -C "$ssh_dir/bundle" -cf - motiv_stand.env gigachat_api_key deepseek_api_key gigachat_ca.pem gigachat_https_proxy |
             ssh -T -i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
               -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_dir/known_hosts" \
               -l "$DEPLOY_USER" -- "$DEPLOY_HOST" '
@@ -59,8 +61,9 @@ jobs:
                 tmp=$(mktemp -d .secrets/bundle.XXXXXX)
                 trap "rm -rf -- \"$tmp\"" EXIT
                 tar -xf - -C "$tmp"
-                for file in motiv_stand.env gigachat_api_key deepseek_api_key gigachat_ca.pem; do
-                  test -s "$tmp/$file"
+                for file in motiv_stand.env gigachat_api_key deepseek_api_key gigachat_ca.pem gigachat_https_proxy; do
+                  test -f "$tmp/$file"
+                  if [ "$file" != gigachat_https_proxy ]; then test -s "$tmp/$file"; fi
                   chmod 600 "$tmp/$file"
                   mv -f -- "$tmp/$file" ".secrets/$file"
                 done

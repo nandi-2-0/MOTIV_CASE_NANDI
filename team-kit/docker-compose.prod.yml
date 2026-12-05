@@ -21,6 +21,7 @@ services:
       - motiv_stand
       - gigachat_api_key
       - gigachat_ca
+      - gigachat_https_proxy
       - deepseek_api_key
     restart: unless-stopped
 
@@ -31,5 +32,7 @@ secrets:
     file: ./.secrets/gigachat_api_key
   gigachat_ca:
     file: ./.secrets/gigachat_ca.pem
+  gigachat_https_proxy:
+    file: ./.secrets/gigachat_https_proxy
   deepseek_api_key:
     file: ./.secrets/deepseek_api_key
