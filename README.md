@@ -1,1 +1,0 @@
-# MOTIV_CASE_NANDI
