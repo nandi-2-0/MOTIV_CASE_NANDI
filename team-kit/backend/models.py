@@ -10,10 +10,19 @@ from typing import Protocol
 
 
 INTENTS = frozenset({
-    "balance", "tariff", "packs", "next_charge", "charges", "payments", "diagnose",
+    "balance", "coverage", "tariff", "packs", "next_charge", "charges", "payments", "diagnose",
     "activate", "deactivate", "refund", "operator", "kb", "clarify", "off_topic",
+    "service_price", "service_options", "debt", "connection_blockers",
 })
 ACTION_INTENTS = {"activate", "deactivate"}
+READ_PARAMETERS = {
+    "charges": {"period", "amount", "target"},
+    "payments": {"period", "amount"},
+    "packs": {"data", "minutes", "sms"},
+    "service_price": {"target"},
+    "service_options": {"target", "condition"},
+    "clarify": {"target"},
+}
 
 
 @dataclass(frozen=True)
@@ -26,6 +35,7 @@ class ModelCall:
     error: str | None = None
     simulated: bool = True
     price: float | None = None
+    validation_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +61,10 @@ class Route:
     date_mentioned: date | None = None
     amount_mentioned: int | None = None
     classified_intents: tuple[str, ...] = ()
+    horizon_days: int | None = None
+    unresolved: bool = False
+    parameters: dict[str, dict[str, str]] | None = None
+    model_plan: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +91,34 @@ def _has(pattern: str, text: str) -> bool:
     return re.search(pattern, text) is not None
 
 
+DAY_WORDS = {"один": 1, "два": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6,
+             "семь": 7, "восемь": 8, "девять": 9, "десять": 10}
+
+
+def requested_horizon(text: str) -> int | None:
+    values = set()
+    if _has(r"\bдо завтра\b", _normalize(text)):
+        values.add(1)
+    for token in re.findall(r"\b(\d{1,3}|" + "|".join(DAY_WORDS) + r")\s+(?:дня|дней|день|суток|сутки)\b", _normalize(text)):
+        value = int(token) if token.isdigit() else DAY_WORDS[token]
+        if 1 <= value <= 366:
+            values.add(value)
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def coverage_requested(text: str, previous: tuple[str, ...] = ()) -> bool:
+    text = _normalize(text)
+    goal = _has(r"хват\w*|протян\w*|достаточ\w*|покро\w*|на сколько дней", text)
+    subject = _has(r"баланс|средств|денег|деньги|абонплат|плат[уы]\s+(?:за|по)|очередн\w*\s+плат", text)
+    money_context = bool(set(previous) & {"balance", "coverage"}) and not _has(
+        r"\b(?:гб|гигабайт\w*|минут\w*|смс|sms)\b", text
+    )
+    return goal and (subject or money_context) or (
+        money_context and requested_horizon(text) is not None
+        and bool(re.fullmatch(r"(?:а\s+)?на\s+\w+\s+(?:дня|дней|день|суток|сутки)[?!.]*", text))
+    )
+
+
 _REFUND = r"возврат|оспор|деньги назад|верн\w*[^.!?]{0,40}(?:деньг|платеж|снял|списа|сумм|средств|пополн)"
 _REFUND_REFERENCE = r"\b(?:перв(?:ое|ую)|втор(?:ое|ую)|трет(?:ье|ью)|последн(?:ее|юю)|это|ее|его|то,? что)\b"
 _PAYMENT_PROBLEM = (
@@ -84,8 +126,13 @@ _PAYMENT_PROBLEM = (
     r"\b(?:пополнил|оплатил)\w*[^.!?]{0,35}[.!]\s*(?:но\s+)?деньги\s+не\s+(?:приш|зачис|поступ|дош)\w*|"
     r"\b(?:платеж|пополн)\w*[^.!?]{0,35}\bне\s+(?:приш|зачис|поступ|дош)\w*"
 )
+_HUMAN = r"(?:оператор\w*|(?:жив\w*\s+)?человек\w*|сотрудник\w*\s+поддержк\w*|специалист\w*)"
+_HUMAN_HELP = (
+    rf"\b(?:нуж\w*|можно|позов\w*|соедин\w*|переключ\w*|поговор\w*)\b[^.!?]{{0,34}}\b{_HUMAN}\b"
+    r"|\bпереда\w*\s+(?:(?:мое|это)\s+)?обращени\w*\b|\bживой человек\b"
+)
 _OPERATOR = (
-    r"\b(?:оператор(?:а|у|ом)?|живой человек)\b|(?:перенос|перенес|перенест)\w*[^.!?]{0,35}номер|"
+    r"\bоператор(?:а|у|ом)?\b|" + _HUMAN_HELP + r"|(?:перенос|перенес|перенест)\w*[^.!?]{0,35}номер|"
     r"(?:не\s+(?:приш|зачис|поступ)|пропал)\w*[^.!?]{0,35}(?:платеж|пополн)|"
     r"(?:платеж|пополн)\w*[^.!?]{0,35}(?:не\s+(?:приш|зачис|поступ)|пропал)|"
     r"разблок\w*|(?:заблок|блокиров)\w*[^.!?]{0,30}(?:номер|сим|sim)|"
@@ -137,8 +184,10 @@ _DIAGNOSE = (
     r"скорост\w*[^.!?]{0,16}(?:упала|низк)|(?:низк\w*|упала)\s+скорост|еле\s+груз|"
     r"\b(?:нет|пропал\w*|исчез\w*)\s+доступ\w*\s+(?:в\s+сеть|к\s+интернет)"
 )
-_INTERNET_UNITS = r"(?:интернет\w*|инет\w*|гб|гигабайт\w*|гиг(?:ов|а|и)?|трафик\w*)"
-_UNITS = rf"(?:{_INTERNET_UNITS}|минут\w*|смс|sms)"
+_INTERNET_UNITS = r"(?:интернет\w*|инет\w*|гб|гигабайт\w*|гиг(?:ов|а|и)?|трафик\w*|мобильн\w*\s+данн\w*)"
+_MINUTE_UNITS = r"(?:минут\w*|(?:на\s+)?звонк\w*|проговор\w*|разговар\w*)"
+_SMS_UNITS = r"(?:смс|sms)"
+_UNITS = rf"(?:{_INTERNET_UNITS}|{_MINUTE_UNITS}|{_SMS_UNITS})"
 _PACKS = (
     r"\bостатк\w*|\bостаток(?!\s+(?:денег|на\s+сч))|\bисчерпан\w*|"
     r"(?:пакет|гигабайт|трафик)\w*[^.!?]{0,16}(?:законч|кончил|остал)|"
@@ -155,7 +204,7 @@ _FEE_DATE = (
 _CHARGE_SHORTHAND = (
     r"\b(?:почему|за\s+что)\b[^.!?]{0,32}\b(?:дважды|два\s+раза)\s+по\s+(\d{1,8})(?:[,.](\d{1,2}))?\b"
 )
-_CHARGES = r"списа(?:л|ни)|(?:сняли|снима\w*)\s+(?:\d|деньг)|(?:сколько|за\s+что|почему|вчера)\b[^.!?]{0,36}\bсняли\b|детализац|" + _CHARGE_SHORTHAND
+_CHARGES = r"\bсписа(?:л|ни)\w*|(?:сняли|снима\w*)\s+(?:\d|деньг)|(?:сколько|за\s+что|почему|вчера|что)\b[^.!?]{0,36}\b(?:сняли|снимали)\b|детализац|" + _CHARGE_SHORTHAND
 _BALANCE = r"\bбал{1,2}анс\w*|сколько\s+(?:денег|бабок)|остаток\s+(?:денег|на\s+сч)|денег\s+на\s+сч"
 _BALANCE_REQUEST = (
     r"\b(?:покаж\w*|проверь\w*|скажи\w*|какой|каков|сколько|есть\s+ли)\b[^.!?,;]{0,35}"
@@ -165,7 +214,7 @@ _BALANCE_BACKGROUND = (
     r"(?:деньг\w*|бабк\w*|средств\w*)\s+(?:на\s+\w+\s+)?(?:вроде\s+)?(?:есть|на месте)"
     r"|баланс\w*\s+(?:вроде\s+)?положительн\w*|на\s+балансе\s+(?:деньг\w*|средств\w*)\s+есть"
 )
-_KB = r"роуминг|за\s+границ|режим\w*\s+модем|модем|\bapn\b|точк\w*\s+доступ|бел\w*\s+списк"
+_KB = r"роуминг|за\s+границ|режим\w*\s+модем|модем|\bapn\b|точк\w*\s+доступ|бел\w*\s+списк|\bразда\w*\s+интернет"
 _MOTIV = r"\bмотив\w*\b|\bсим-карт\w*|тариф|абонент|абонплат|платеж|связь|интернет|\bуслуг\w*"
 _OFF_TOPIC = (
     r"погод\w*|фильм\w*|сериал\w*|рецепт\w*|\bстих(?:и|отворен\w*)?\b|"
@@ -173,7 +222,8 @@ _OFF_TOPIC = (
     r"\b(?:weather|movie|recipe)\b"
 )
 _ACTIVATE = r"\b(?:подключ|докуп|добав|активир|включ|перезагру|накин|докин|вруб)\w*"
-_DEACTIVATE = r"\b(?:отключ|деактивир|выключ|выруб|отмени)\w*|\b(?:убер|сними|снимите)\w*"
+_DEACTIVATE = r"\b(?:отключ|деактивир|выключ|выруб|отмен[ия])\w*|\b(?:убер|сними|снимите)\w*"
+_READ_INSTEAD = r"\b(?:передумал\w*|погоди\w*|стоп|пока не буду|сам решу)\b"
 _CHANGE_SERVICE = (
     r"услуг|подписк|пакет|\d+\s*(?:гб|gb)|\bгиг\w*|мобильн\w*\s+интернет|"
     r"доступн\w*\s+интернет|роуминг|перезагру"
@@ -231,10 +281,31 @@ _DIRECT_PATTERNS = {
 def direct_profile_route(message: str) -> Route | None:
     """Однозначные запросы чтения, полностью покрытые правилами."""
     text = " ".join(_normalize(message).split())
+    if re.fullmatch(r"проверь(?:те)? (?:мой )?(?:мобильный интернет|связь)[.!?]*", text):
+        return Route(("diagnose",), False, "", "rules", (), 0)
     text = _DIRECT_PREFIX.sub("", text, count=1).strip(" .?!")
     text = re.sub(r",? пожалуйста[.?!]*$", "", text)
     if not text:
         return None
+    # Shared interrogatives apply to every coordinated object.
+    remaining = re.fullmatch(
+        r"(?:сколько\s+|какие\s+(?:у меня\s+)?(?:еще\s+)?остатки\s+)(.+?)"
+        r"\s*(?:осталось|остались|есть|доступно)?", text
+    )
+    if remaining:
+        objects = re.sub(r"\b(?:у меня|мне|еще|сейчас|теперь|по|осталось|остались|есть|доступно)\b", "", remaining[1])
+        parts = re.split(r"\s+и\s+|\s*,\s*", " ".join(objects.split()))
+        labels = []
+        for part in parts:
+            if re.fullmatch(r"денег|деньгам|средств|рублей|денежных средств", part.strip()):
+                labels.append("balance")
+            elif re.fullmatch(_UNITS, part.strip()):
+                labels.append("packs")
+            else:
+                break
+        else:
+            if labels:
+                return Route(tuple(dict.fromkeys(labels)), False, "", "rules", (), 0)
 
     def match(query):
         query = _DIRECT_PREFIX.sub("", query.strip(" ,.!?"), count=1)
@@ -287,6 +358,10 @@ def _service_actions(segment: str, *, require_target: bool = True) -> list[str]:
 
 def service_changes_declined(text: str) -> bool:
     text = _normalize(text)
+    if _has(r"\b(?:ничего\s+(?:пока\s+)?не\s+меня\w*|менять\s+ничего\s+не\s+(?:надо|нужно))\b", text):
+        return True
+    if _has(_READ_INSTEAD, text) and _has(r"\b(?:цен\w*|стоимост\w*|стои\w*|обойд\w*|только)\b", text):
+        return True
     if _has(_SERVICE_HOLD, text):
         return True
     return any(_has(_NEGATION, text[:match.start()]) for pattern in (_ACTIVATE, _DEACTIVATE)
@@ -328,8 +403,15 @@ def diagnosis_requested(text: str) -> bool:
 
 
 def traffic_balance_requested(text: str) -> bool:
+    return requested_pack_units(text) == ("ГБ",)
+
+
+def requested_pack_units(text: str, parameters: dict[str, str] | None = None) -> tuple[str, ...]:
+    patterns = {"data": ("ГБ", _INTERNET_UNITS), "minutes": ("Мин", _MINUTE_UNITS), "sms": ("SMS", _SMS_UNITS)}
+    if parameters and any(key in parameters for key in patterns):
+        return tuple(unit for key, (unit, _) in patterns.items() if key in parameters)
     text = _normalize(text)
-    return _has(rf"\b{_INTERNET_UNITS}\b", text) and not _has(r"\b(?:минут\w*|смс|sms)\b", text)
+    return tuple(unit for unit, pattern in patterns.values() if _has(rf"\b{pattern}\b", text))
 
 
 def diagnostic_retry(text: str) -> bool:
@@ -369,7 +451,7 @@ def payment_lookup(text: str) -> bool:
     text = _normalize(text)
     if payment_problem(text) or not _has(_PAYMENT_CONTEXT, text):
         return False
-    return _has(_PAYMENT_QUERY, text) or any(
+    return _has(_PAYMENT_QUERY, text) or _has(r"\bвходящ\w+\s+\d+\s*(?:₽|руб)|\bпришло на номер\b", text) or any(
         _has(_PAYMENT_ARRIVAL, clause) and (_has(_PAYMENT_REFERENCE, clause) or _has(_PAYMENT_CONTEXT, clause))
         for clause in _service_clauses(text)
     )
@@ -388,8 +470,9 @@ def _explicit_service_queries(message: str):
 def handoff_grounded(text: str, previous: tuple[str, ...], intent: str) -> bool:
     normalized = _normalize(text)
     if intent == "operator" and _has(
-        r"\bоператор\w*\s+(?:мне\s+)?не\s+нуж\w*"
-        r"|\b(?:не (?:нужен|зови\w*|перевод\w*|соедин\w*)|без)\s+(?:меня\s+)?(?:к\s+)?оператор",
+        rf"\b{_HUMAN}\s+(?:мне\s+)?не\s+нуж\w*"
+        rf"|\b(?:не (?:нужен|зови\w*|перевод\w*|соедин\w*)|без)\s+(?:меня\s+)?(?:к\s+)?{_HUMAN}"
+        r"|\bне\s+переда\w*\s+(?:мое\s+)?обращен",
         normalized,
     ):
         return False
@@ -400,7 +483,7 @@ def handoff_grounded(text: str, previous: tuple[str, ...], intent: str) -> bool:
 
 def _known_intents(segment: str, previous: tuple[str, ...]) -> list[str]:
     labels = []
-    refund = not _has(r"\bвозврат\w*\s+не\s+нуж\w*|\bне\s+верн\w*", segment) and (
+    refund = not _has(r"\bвозврат\w*\s+не\s+нуж\w*|\bне\s+верн\w*|\bвозвраща\w*[^.!?]{0,16}\bне\s+прошу", segment) and (
         _has(_REFUND, segment) or (_has(r"\bверн(?:и|ите|уть)\b", segment)
                                   and ("charges" in previous or refund_reference(segment)))
     )
@@ -431,7 +514,34 @@ def _known_intents(segment: str, previous: tuple[str, ...]) -> list[str]:
     return labels
 
 
+def recover_read_tasks(text, intents, parameters):
+    """Keep independently grounded reads when the classification is incomplete."""
+    normalized = _normalize(text)
+    tasks = set()
+    if "packs" in parameters or _has(
+        rf"\b(?:сколько|остал\w*|остат\w*|есть\s+ли)\b[^.!?]{{0,62}}\b{_UNITS}\b"
+        rf"|\b{_UNITS}\b[^.!?]{{0,30}}\bостал\w*\b", normalized
+    ):
+        if not _has(r"\b(?:как|почему)\b[^.!?]{0,20}\b(?:не получается|не пускает)", normalized):
+            tasks.add("packs")
+    if _has(r"\b(?:долг|в минус|минус\w*)\b", normalized) and _has(
+        r"\b(?:сколько|на сколько)\b[^.!?]{0,45}\b(?:не хватает|минус|долг\w*)\b|\bдо нуля\b",
+        normalized,
+    ) and not _has(r"\bабонплат|\bочередн\w*\s+плат", normalized):
+        tasks.add("debt")
+    if "connection_blockers" in intents and not _has(
+        r"\b(?:если|после\s+того|после\s+оплат\w*|остан\w*|еще что|другое ограничение)\b", normalized
+    ):
+        tasks.add("diagnose")
+    return tasks
+
+
 def _follow_up(text: str, previous: tuple[str, ...]) -> tuple[str, str]:
+    if re.fullmatch(r"(?:а\s+)?сколько\s+(?:еще\s+)?осталось[?!.]*", text):
+        referents = set(previous) & {"balance", "packs"}
+        return (next(iter(referents)), "") if len(referents) == 1 else ("clarify", "")
+    if re.fullmatch(r"(?:у меня\s+)?ничего\s+не\s+работает[?!.]*", text):
+        return ("diagnose", "") if set(previous) & {"diagnose", "packs"} else ("clarify", "")
     if _has(r"^(?:а\s+)?(?:когда\s+(?:будет\s+)?следующ\w*|следующ\w*\s+когда)(?:\s+тогда)?[?!.]*$", text):
         if {"tariff", "next_charge"} & set(previous) and "charges" not in previous:
             return "next_charge", ""
@@ -483,17 +593,25 @@ def _classify(message: str, previous: tuple[str, ...], *, broad: bool) -> dict:
     kb_query = ""
     for segment in filter(None, (part.strip() for part in _SEGMENTS.split(message))):
         normalized = _normalize(segment)
-        labels = [intent for intent in _known_intents(normalized, previous) if intent != "diagnose"]
+        direct = direct_profile_route(segment)
+        labels = list(direct.intents) if direct else [
+            intent for intent in _known_intents(normalized, previous) if intent != "diagnose"
+        ]
         intents.extend(labels)
         services.extend([intent, segment] for intent in labels if intent in ACTION_INTENTS)
         if "kb" in labels:
             kb_query = "роуминг" if _has(r"роуминг|за\s+границ", normalized) else (
                 "белые списки" if "списк" in normalized else "настройки APN режим модема"
             )
+    if coverage_requested(text, previous):
+        intents = [intent for intent in intents if intent not in {"balance", "next_charge", "tariff", "clarify"}]
+        intents.append("coverage")
     if diagnosis_requested(text):
         intents.insert(0, "diagnose")
     if payment_lookup(text) and "refund" not in intents:
         intents.append("payments")
+    if _has(_HUMAN_HELP, text) and handoff_grounded(text, previous, "operator"):
+        intents.append("operator")
     if not intents:
         intent, kb_query = _follow_up(text, previous)
         if intent == "clarify" and broad and _has(_MOTIV, text):
@@ -515,13 +633,19 @@ class OfflineLight:
     async def classify(self, message: str, previous: tuple[str, ...]) -> object:
         route = _classify(message, previous, broad=False)
         if self.review_unknown:
-            clauses = [part for clause in _service_clauses(message)
-                       for part in re.split(r",\s+(?!(?:а|но)\b)|\s+и\s+", _normalize(clause))]
+            def covered(clause):
+                return bool(
+                    direct_profile_route(clause)
+                    or re.fullmatch(r"(?:(?:сегодня|теперь|сейчас|уже)\s+)*" + _RECOVERED, clause)
+                    or re.fullmatch(r"(?:ладно[, ]+)?\w+\s+потом", clause)
+                    or ("diagnose" in route["intents"] and re.fullmatch(_BALANCE_BACKGROUND, clause))
+                )
+
             explicit = all(
-                direct_profile_route(clause) or diagnosis_requested(clause)
-                or _has(_RECOVERED, clause)
-                or ("diagnose" in route["intents"] and re.fullmatch(_BALANCE_BACKGROUND, clause))
-                for clause in clauses
+                covered(_normalize(clause)) or all(covered(part) for part in re.split(
+                    r",\s+(?!(?:а|но)\b)|\s+и\s+", _normalize(clause)
+                ))
+                for clause in _service_clauses(message)
             )
             # A broad lexical match is a fallback. Only fully covered read requests
             # can short-circuit the provider.
@@ -540,10 +664,13 @@ class OfflineStrong:
 
 
 def _validate_route(payload: object, message: str) -> None:
-    if not isinstance(payload, dict) or set(payload) != {
+    if not isinstance(payload, dict) or set(payload) - {"horizon_days", "parameters", "cancelled"} != {
         "intents", "yesterday", "services", "kb_query", "needs_review",
     }:
         raise ValueError("classification schema")
+    horizon = payload.get("horizon_days")
+    if horizon is not None and (type(horizon) is not int or horizon != requested_horizon(message)):
+        raise ValueError("ungrounded horizon")
     intents = payload["intents"]
     if (
         not isinstance(intents, list) or not intents or len(intents) > len(INTENTS)
@@ -555,9 +682,7 @@ def _validate_route(payload: object, message: str) -> None:
         raise ValueError("classification flags")
     if payload["yesterday"] != _has(r"\bвчера\b", _normalize(message)):
         raise ValueError("ungrounded date")
-    if not isinstance(payload["kb_query"], str) or payload["kb_query"] not in {
-        "", "роуминг", "белые списки", "настройки APN режим модема",
-    }:
+    if not isinstance(payload["kb_query"], str) or len(payload["kb_query"]) > 120:
         raise ValueError("classification KB topic")
     services = payload["services"]
     if not isinstance(services, list) or len(services) > 20:
@@ -574,6 +699,54 @@ def _validate_route(payload: object, message: str) -> None:
             raise ValueError("ungrounded service fragment")
     if ACTION_INTENTS & set(intents) != {intent for intent, _ in services}:
         raise ValueError("missing service fragment")
+
+
+def grounded_parameters(payload, message):
+    raw = payload.get("parameters")
+    parameters = {}
+    if not isinstance(raw, dict):
+        return parameters
+    aliases = {"internet": "data", "calls": "minutes", "date": "period", "service": "target"}
+    for intent, fields in raw.items():
+        if intent not in READ_PARAMETERS or not isinstance(fields, dict):
+            continue
+        grounded = {}
+        for key, fragment in fields.items():
+            field = aliases.get(key, key)
+            if field not in READ_PARAMETERS[intent] or not isinstance(fragment, str) or not 1 <= len(fragment) <= 160:
+                continue
+            pattern = re.escape(fragment)
+            if fragment[0].isdigit():
+                pattern = r"(?<![\d.,])" + pattern
+            if fragment[-1].isdigit():
+                pattern += r"(?!\d|[.,]\d)"
+            match = re.search(pattern, message, re.I) if fragment.strip() else None
+            if match and intent == "packs" and not _has(
+                {"data": _INTERNET_UNITS, "minutes": _MINUTE_UNITS, "sms": _SMS_UNITS}[field],
+                _normalize(match[0]),
+            ):
+                continue
+            if match:
+                grounded[field] = match[0]
+            elif field in {"period", "amount", "target", "condition"} and intent != "clarify":
+                # The executor must ask instead of widening a request with an ungrounded filter.
+                grounded[field] = ""
+        if grounded:
+            parameters[intent] = grounded
+    return parameters
+
+
+def grounded_kb_topic(topic, message):
+    if topic in {"", "роуминг", "белые списки", "настройки APN режим модема", "режим модема"}:
+        return topic
+    text = _normalize(message)
+    if _has(r"\b(?:роуминг|за границ)", text):
+        return "роуминг"
+    if _has(r"бел\w*\s+спис", text):
+        return "белые списки"
+    if _has(r"модем|разда\w*\s+интернет", text):
+        return "режим модема"
+    return "настройки APN режим модема" if _has(r"\bapn\b|точк\w*\s+доступ", text) else ""
 
 
 def _validate_order(payload: object, facts: tuple[str, ...]) -> None:
@@ -610,6 +783,7 @@ class ModelRouter:
         payload = None
         output_tokens = 0
         error = None
+        validation_error = None
         simulated = True
         input_tokens = _estimated_tokens(json.dumps(args, ensure_ascii=False))
         try:
@@ -629,11 +803,13 @@ class ModelRouter:
             if error is None:
                 try:
                     validate(payload)
-                except (TypeError, ValueError, RecursionError):
+                except (TypeError, ValueError, RecursionError) as exc:
                     error = "invalid_output"
+                    # Validators raise fixed schema labels, never customer input.
+                    validation_error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         call = ModelCall(
             name, task, input_tokens, output_tokens,
-            (perf_counter() - start) * 1000, error, simulated,
+            (perf_counter() - start) * 1000, error, simulated, validation_error=validation_error,
         )
         return (None if error else payload), call
 
@@ -657,10 +833,19 @@ class ModelRouter:
             )
             calls.append(call)
             source = "strong"
+            if call.error == "invalid_output" and getattr(self.strong, "retry_invalid", 0):
+                payload, call = await self._invoke(
+                    self.strong, "strong", "classify", (message, previous),
+                    lambda result: _validate_route(result, message),
+                )
+                calls.append(call)
+                retries += 1
+        model_plan = payload if source == "strong" and not calls[-1].simulated else None
         if payload is None or payload["needs_review"]:
             payload = _classify(message, previous, broad=True)
             source = "fallback"
         intents = list(payload["intents"])
+        parameters = grounded_parameters(payload, message)
         services = list(dict.fromkeys((intent, fragment) for intent, fragment in payload["services"]))
         for action, clause in _explicit_service_queries(message):
             if not any(verb == action and fragment in clause for verb, fragment in services):
@@ -675,11 +860,25 @@ class ModelRouter:
             intents.remove("clarify")
         clauses = [_normalize(clause) for clause in _service_clauses(message)]
         normalized = _normalize(message)
+        requested_fields = set()
+        for clause in clauses:
+            direct = direct_profile_route(clause)
+            if direct:
+                requested_fields.update(set(direct.intents) & {"balance", "packs", "tariff", "next_charge"})
+        if re.fullmatch(r"(?:у меня\s+)?ничего\s+не\s+работает[?!.]*", normalized):
+            intents = ["diagnose"] if set(previous) & {"diagnose", "packs"} else ["clarify"]
+        coverage = coverage_requested(message, previous)
+        if coverage:
+            intents = [intent for intent in intents if intent not in {"balance", "next_charge", "tariff", "clarify"}]
+            intents.append("coverage")
         diagnostic_status = _diagnostic_status(normalized)
         if "diagnose" in intents and diagnostic_status is False:
             intents.remove("diagnose")
-        if "diagnose" in intents or diagnostic_status is True:
-            balance_requested = any(
+        explicit_outage = any((direct := direct_profile_route(clause)) and "diagnose" in direct.intents
+                              or re.fullmatch(r"мобила (?:перестала|не) (?:за)?груз\w*", clause)
+                              for clause in clauses)
+        if "diagnose" in intents or (diagnostic_status is True and (model_plan is None or explicit_outage)):
+            balance_requested = "balance" in requested_fields or any(
                 _has(_BALANCE_REQUEST, clause) or re.fullmatch(_DIRECT_PATTERNS["balance"], clause)
                 for clause in clauses
             )
@@ -707,13 +906,38 @@ class ModelRouter:
                 incidental.add("operator")
             intents = [intent for intent in intents if intent not in incidental]
             intents.append("payments")
+        if _has(_HUMAN_HELP, normalized) and handoff_grounded(message, previous, "operator"):
+            intents = [intent for intent in intents if intent not in {"clarify", "off_topic"}]
+            intents.append("operator")
+            if "refund" in intents and not handoff_grounded(message, previous, "refund"):
+                intents.remove("refund")
+        requested = recover_read_tasks(message, intents, parameters)
+        if "diagnose" in requested and "connection_blockers" in intents:
+            intents.remove("connection_blockers")
+        if requested and set(intents) <= {"clarify", "off_topic", "operator"} and not (
+            "operator" in intents and handoff_grounded(message, previous, "operator")
+        ):
+            intents = []
+        intents.extend(sorted(requested - set(intents)))
+        if service_changes_declined(message):
+            intents = [intent for intent in intents if intent not in ACTION_INTENTS]
+            services = []
         operation_date, amount = (None, None)
+        if requested_fields:
+            if model_plan is None:
+                intents = [intent for intent in intents if intent != "clarify"]
+            intents.extend(sorted(requested_fields - set(intents)))
         if {"charges", "refund"} & set(intents):
             operation_date, amount = _charge_parameters(message, previous)
         return Route(
-            tuple(intents or ["clarify"]), _yesterday(normalized), services[0][1] if services else "",
-            source, tuple(calls), retries, tuple(services), payload["kb_query"], operation_date, amount,
-            tuple(payload["intents"]),
+            tuple(dict.fromkeys(intents or ["clarify"])), _yesterday(normalized), services[0][1] if services else "",
+            source, tuple(calls), retries, tuple(services), grounded_kb_topic(payload["kb_query"], message), operation_date, amount,
+            tuple(payload["intents"]), requested_horizon(message) if coverage or "coverage" in intents else None,
+            source == "fallback" and not (coverage or requested) and not (
+                _diagnostic_status(normalized) is False
+                and any(direct_profile_route(clause) for clause in clauses)
+            ),
+            {intent: fields for intent, fields in parameters.items() if intent in intents}, model_plan,
         )
 
     async def synthesize(self, message: str, facts: tuple[str, ...]) -> Synthesis:

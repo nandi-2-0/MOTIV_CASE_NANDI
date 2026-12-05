@@ -19,6 +19,7 @@ export default function App() {
   const [profile, setProfile] = useState(null);
   const [profileError, setProfileError] = useState('');
   const [hint, setHint] = useState(null);
+  const [hintDismissed, setHintDismissed] = useState(false);
   const [menu, setMenu] = useState(false);
   const [topUp, setTopUp] = useState(false);
   const [highlightServices, setHighlightServices] = useState(false);
@@ -44,15 +45,20 @@ export default function App() {
     if (!authed) return;
     setProfile(null);
     setHint(null);
-    loadProfile().then((p) => {
-      if (p) {
-        const token = getToken();
-        proactiveHint({ profile: p, token }).then((next) => {
-          if (token === getToken()) setHint(next);
-        }).catch(() => {});
-      }
-    });
+    setHintDismissed(false);
+    loadProfile();
   }, [authed, loadProfile]);
+
+  useEffect(() => {
+    setHint(null);
+    if (!authed || !profile || hintDismissed || profileError) return undefined;
+    const token = getToken();
+    let active = true;
+    proactiveHint({ profile, token }).then((next) => {
+      if (active && token === getToken()) setHint(next);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [authed, profile, hintDismissed, profileError]);
 
   // Вернулись со страницы оплаты (или из «телефона абонента») — подтягиваем свежий профиль.
   useEffect(() => {
@@ -93,7 +99,7 @@ export default function App() {
               <HomeScreen profile={profile} error={profileError} hint={hint}
                 highlightServices={highlightServices}
                 onHighlightServicesDone={() => setHighlightServices(false)}
-                onHint={(h) => goChat(h.message || null, 'home')} onOpenMenu={() => setMenu(true)}
+                onHint={(h) => { setHintDismissed(true); goChat(h.message || null, 'home'); }} onOpenMenu={() => setMenu(true)}
                 onTopUp={READ_ONLY ? undefined : () => setTopUp(true)} />
               <TabBar active="home" onNavigate={setScreen} />
             </>

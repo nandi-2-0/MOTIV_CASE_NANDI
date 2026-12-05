@@ -57,6 +57,114 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("question", request.url.params)
         return httpx.Response(200, json={"results": self.kb_results})
 
+    async def test_complete_composed_reads_and_context(self):
+        for account, gb, balance in (("9000000001", "5.25 ГБ", "133,54 ₽"),
+                                     ("9000000004", "0 ГБ", "875,61 ₽")):
+            headers = await login(self.client, account)
+            for text in ("Сколько интернета и денег осталось?", "Сколько денег и интернета у меня ещё есть?",
+                         "Какие у меня ещё остатки по интернету и по деньгам?"):
+                start = len(self.requests)
+                response = await self.client.post("/chat", headers=headers, json={"message": text})
+                cards = [e for e in decode_events(response) if e["type"] == "card"]
+                rows = cards[0]["rows"]
+                self.assertIn(gb, [r["value"] for r in rows])
+                self.assertIn(balance, [r["value"] for r in rows])
+                self.assertEqual(self.app.state.metrics[-1]["calls"], [])
+                self.assertEqual(self.requests[start:], [("GET", "/profile")])
+            response = await self.client.post("/chat", headers=headers, json={
+                "message": "Ладно, расходы потом. Сколько теперь у меня минут и денег?",
+            })
+            rows = next(e["rows"] for e in decode_events(response) if e["type"] == "card")
+            self.assertIn(balance, [row["value"] for row in rows])
+            self.assertIn("184 Мин", [row["value"] for row in rows])
+            self.assertFalse(any(not call["simulated"] for call in self.app.state.metrics[-1]["calls"]))
+            response = await self.client.post("/chat", headers=headers, json={"message": "Сколько осталось?"})
+            self.assertIn("Какой остаток", decode_events(response)[1]["text"])
+            for query, label in (("Покажи баланс", "Баланс"), ("Сколько интернета осталось?", "Остаток")):
+                await self.client.post("/chat", headers=headers, json={"message": query})
+                response = await self.client.post("/chat", headers=headers, json={"message": "Сколько осталось?"})
+                self.assertEqual(decode_events(response)[1]["rows"][0]["label"], label)
+
+    async def test_coverage_uses_model_task_and_server_facts(self):
+        from backend.models import ProviderReply
+        from backend.main import private_for_model
+
+        class Model(OfflineStrong):
+            async def classify(self, message, previous):
+                return ProviderReply({"intents": ["coverage"], "yesterday": False, "services": [],
+                                      "kb_query": "", "needs_review": False}, "deepseek-flash", 100, 25)
+
+        app = create_app(
+            official=OfficialStand("team", "test-secret", transport=httpx.MockTransport(self.upstream)),
+            official_model=Model(),
+        )
+        self.assertFalse(private_for_model("На 4 дня хватит 230 рублей и 3 ГБ?"))
+        for secret_text in ("На 4 дня хватит? Код SMS 1234", "Пароль 1234, на 4 дня хватит?",
+                            "На 4 дня хватит? Мой номер 9000000001"):
+            self.assertTrue(private_for_model(secret_text))
+        async with httpx.AsyncClient(base_url="http://client", transport=httpx.ASGITransport(app=app)) as client:
+            for account, amount in (("9000000001", "316,46 ₽"), ("9000000004", "425,61 ₽")):
+                headers = await login(client, account)
+                response = await client.post("/chat", headers=headers, json={
+                    "message": "Хватит ли баланса на ближайшую абонплату?",
+                })
+                answer = " ".join(e.get("text", "") for e in decode_events(response))
+                self.assertIn(amount, answer)
+                trace = app.state.metrics[-1]
+                self.assertEqual(trace["classified_intents"], ["coverage"])
+                self.assertEqual(trace["intents"], ["coverage"])
+                self.assertEqual(trace["calls"][-1]["provider"], "deepseek-flash")
+                self.assertIsNone(trace["calls"][-1]["error"])
+                self.assertEqual(trace["reads"], ["profile"])
+
+    async def test_coverage_horizon_and_incomplete_data(self):
+        from dataclasses import replace
+        from backend.billing import parse_profile
+        from backend.main import coverage_answer
+        profile = parse_profile(self.profiles["9000000004"])
+        soon = (local_date() + timedelta(days=2)).strftime("%d.%m.%Y")
+        later = (local_date() + timedelta(days=7)).strftime("%d.%m.%Y")
+        self.assertIn("425,61 ₽", coverage_answer(replace(profile, next_charge=soon), 4))
+        self.assertIn("за пределами", coverage_answer(replace(profile, next_charge=later), 4))
+        self.assertIn("неизвестна", coverage_answer(replace(profile, next_charge=None), 4))
+        self.assertIn("не хватает подтверждённого", coverage_answer(replace(profile, fee=None), 4))
+
+    async def test_unclear_complaint_requires_subject_and_new_topic_wins(self):
+        headers = await login(self.client, "9000000008")
+        for context, expected in ((None, "clarify"), ("Сколько интернета осталось?", "diagnose")):
+            if context:
+                await self.client.post("/chat", headers=headers, json={"message": context})
+            response = await self.client.post("/chat", headers=headers, json={"message": "У меня ничего не работает"})
+            self.assertEqual(self.app.state.metrics[-1]["intents"], [expected])
+            if context is None:
+                self.assertIn("Что именно", decode_events(response)[1]["text"])
+        response = await self.client.post("/chat", headers=headers, json={
+            "message": "У коллеги сеть пропала, у меня какой тариф?",
+        })
+        self.assertEqual(self.app.state.metrics[-1]["intents"], ["tariff"])
+        self.assertIsNone(self.app.state.metrics[-1]["reason"])
+        self.assertTrue(any(event["type"] == "card" for event in decode_events(response)))
+
+    async def test_coverage_provider_failure_and_private_parameters(self):
+        requests = []
+        def fail(request):
+            requests.append(request)
+            return httpx.Response(429)
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(fail))
+        app = create_app(
+            official=OfficialStand("team", "test-secret", transport=httpx.MockTransport(self.upstream)),
+            official_model=trial,
+        )
+        async with httpx.AsyncClient(base_url="http://client", transport=httpx.ASGITransport(app=app)) as client:
+            headers = await login(client, "9000000001")
+            for prompt in ("Хватит ли баланса на 4 дня?", "Мой пароль 1234. Хватит ли баланса на 4 дня?"):
+                response = await client.post("/chat", headers=headers, json={"message": prompt})
+                answer = " ".join(e.get("text", "") for e in decode_events(response))
+                self.assertIn("133,54 ₽", answer)
+                self.assertIn("будущие расходы неизвестны", answer)
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(app.state.metrics[-1]["intents"], ["coverage"])
+
     async def test_login_balances_and_knowledge_follow_bound_sessions(self):
         first = await login(self.client, "9000000001")
         second = await login(self.client, "9000000002")

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { getProfile, createPaymentLink, withToken } from '../stand';
+import { getProfile, createPaymentLink, getPaymentStatus, getToken, withToken } from '../stand';
 
 const PRESETS = [100, 300, 500, 1000];
 const money = (x) => Number(x).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
@@ -26,6 +26,22 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
       setLink(await createPaymentLink(Math.round(value * 100) / 100));
     } catch (e) {
       setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const verify = async () => {
+    const token = getToken();
+    setBusy(true);
+    setError('');
+    try {
+      const result = await getPaymentStatus(link.payment_id);
+      if (token !== getToken()) return;
+      if (result.paid === true) onDone(link);
+      else setError('Оплата по этой ссылке пока не подтверждена.');
+    } catch {
+      setError('Не удалось проверить платёж. Повторите проверку позже.');
     } finally {
       setBusy(false);
     }
@@ -67,9 +83,10 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
             <a className="btn-fill btn-block" style={{ textAlign: 'center', textDecoration: 'none' }}
               href={withToken(link.url)} target="_blank" rel="noopener noreferrer">Перейти к оплате</a>
             <div className="sheet-btns">
-              <button className="btn-ghost" style={{ flex: 1 }} onClick={() => onDone(link)}>Я оплатил(а)</button>
+              <button className="btn-ghost" style={{ flex: 1 }} disabled={busy} onClick={verify}>Проверить оплату</button>
               <button className="btn-ghost" onClick={onClose}>Закрыть</button>
             </div>
+            {error && <div className="form-err">{error}</div>}
           </>
         )}
       </div>
