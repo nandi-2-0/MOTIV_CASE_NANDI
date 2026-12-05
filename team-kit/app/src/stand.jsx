@@ -216,7 +216,13 @@ export const listAppeals = () => agentCall('/appeals');
 /** GET /appeals/:id на агенте. */
 export const getAppeal = (id) => agentCall(`/appeals/${encodeURIComponent(id)}`);
 /** POST /appeals/close — закрыть текущий чат как отдельное обращение. */
-export const closeAppeal = () => agentCall('/appeals/close', { method: 'POST' });
+export async function closeAppeal() {
+  const data = await agentCall('/appeals/close', { method: 'POST' });
+  if (!data || !Object.prototype.hasOwnProperty.call(data, 'closed')) {
+    throw new StandError(502, { message: 'Сервер не подтвердил закрытие обращения' });
+  }
+  return data;
+}
 
 /**
  * POST /appeals/:id/resume — продолжить обращение (SSE как /chat).
