@@ -152,3 +152,67 @@ test('the chat opens approved sources and keeps the conversation and action UI i
     delete global.IS_REACT_ACT_ENVIRONMENT;
   }
 });
+
+test('reading earlier messages during a reply survives both the answer and its suggestions', async () => {
+  global.IS_REACT_ACT_ENVIRONMENT = true;
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  let deliver;
+  let finish;
+  const delayedAnswer = new Promise((resolve) => { deliver = resolve; });
+  const delayedEnd = new Promise((resolve) => { finish = resolve; });
+  runAgent.mockImplementationOnce(async function* () {
+    yield { type: 'status' };
+    await delayedAnswer;
+    yield { type: 'message', text: 'Новый ответ', followups: ['Что проверить дальше?'] };
+    await delayedEnd;
+  });
+
+  try {
+    await act(async () => root.render(<ChatScreen />));
+    const thread = host.querySelector('.chat-body');
+    let height = 1800;
+    let position = 0;
+    Object.defineProperties(thread, {
+      clientHeight: { value: 280 },
+      scrollHeight: { get: () => height },
+      scrollTop: {
+        get: () => position,
+        set: (value) => { position = Math.min(value, height - thread.clientHeight); },
+      },
+    });
+    const text = host.querySelector('textarea');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(text, 'Вопрос с ожиданием');
+      text.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => host.querySelector('[aria-label="Отправить"]').click());
+    expect(thread.scrollTop).toBe(1520);
+    await act(async () => {
+      thread.scrollTop = 580;
+      thread.dispatchEvent(new Event('scroll'));
+    });
+
+    height += 100;
+    await act(async () => deliver());
+    expect(thread.textContent).toContain('Новый ответ');
+    expect(thread.textContent).not.toContain('Что проверить дальше?');
+    expect(thread.scrollTop).toBe(580);
+    height += 48;
+    await act(async () => finish());
+    expect(thread.textContent).toContain('Что проверить дальше?');
+    expect(thread.scrollTop).toBe(580);
+
+    const jump = host.querySelector('.chat-jump button');
+    expect(jump.textContent.trim()).toBe('К последним сообщениям');
+    await act(async () => jump.click());
+    expect(thread.scrollTop).toBe(1668);
+    expect(host.querySelector('.chat-jump')).toBeNull();
+    expect(document.activeElement).toBe(thread);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    delete global.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
