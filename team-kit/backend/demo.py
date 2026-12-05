@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from .billing import Operation, Service, kopecks, parse_profile, rub
 from .fixtures import DEMO_PASSWORD, fixture_profiles
 from .security import SESSION_TOKEN, security_text
+from .support_continuity import HotspotFacts
 
 
 def local_date():
@@ -32,6 +33,7 @@ class Session:
     expires: float
     previous: tuple[str, ...] = ()
     previous_kb: str = ""
+    hotspot_facts: HotspotFacts = field(default_factory=HotspotFacts)
     last_charge_scope: tuple[date | None, int | None] = (None, None)
     last_payment_scope: tuple[date | None, int | None] = (None, None)
     shown_operations: tuple[Operation, ...] = ()
@@ -149,6 +151,7 @@ class DemoStand(Sessions):
                 session.sms.clear()
                 session.previous = ()
                 session.previous_kb = ""
+                session.hotspot_facts = HotspotFacts()
                 session.last_charge_scope = (None, None)
                 session.last_payment_scope = (None, None)
                 session.shown_operations = ()

@@ -37,6 +37,8 @@ services:
     environment:
       MOTIV_DEMO: "1"
       MOTIV_MODEL_MODE: ${MOTIV_MODEL_MODE:-cascade}
+      MOTIV_CHAT_TRACE: ${MOTIV_CHAT_TRACE:-0}
+      MOTIV_DIAGNOSTICS_TOKEN: ${MOTIV_DIAGNOSTICS_TOKEN:-}
       MOTIV_DATABASE_URL: postgresql://motiv:motiv@db:5432/motiv
     ports:
       # 8000 на хосте занят другим проектом — локально слушаем 8001
