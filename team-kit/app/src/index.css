@@ -186,27 +186,79 @@ button { font-family: inherit; }
 .sup-search {
   margin: 0 16px 14px; display: flex; align-items: center; gap: 10px;
   background: var(--card); border-radius: 14px; padding: 12px 14px;
+  border: 1px solid transparent; transition: border-color .2s ease, box-shadow .2s ease;
+}
+.sup-search.is-listening {
+  border-color: rgba(243, 112, 33, .45);
+  box-shadow: 0 0 0 3px rgba(243, 112, 33, .14);
 }
 .sup-search-ic { width: 20px; height: 20px; flex: 0 0 auto; }
 .sup-search-input {
   flex: 1 1 auto; min-width: 0; background: transparent; border: none; outline: none;
-  color: var(--text); font-size: 14px; font-family: inherit; padding: 0;
+  color: var(--text); font-size: 14px; font-family: inherit; padding: 0; cursor: text;
 }
 .sup-search-input::placeholder { color: var(--muted); }
-.sup-search-mic {
-  flex: 0 0 auto; display: flex; background: none; border: none; padding: 0;
-  color: var(--orange); cursor: default; opacity: .95;
+/* Убираем нативный крестик type=search — оставляем только наш */
+.sup-search-input::-webkit-search-cancel-button,
+.sup-search-input::-webkit-search-decoration {
+  -webkit-appearance: none; appearance: none; display: none;
 }
-.sup-search-mic svg { width: 22px; height: 22px; }
-.sup-search-mic[aria-pressed] { min-width: 40px; min-height: 36px; align-items: center; justify-content: center; }
-.sup-search-mic:disabled { color: var(--orange); opacity: 1; }
-.sup-search-mic:not(:disabled) { cursor: pointer; }
-.sup-search-mic[aria-pressed="true"] { color: #fff; }
-.sup-search-results { margin: 0 16px 14px; display: grid; gap: 8px; }
-.sup-search-results details { background: var(--card); padding: 12px; border-radius: 12px; }
-.sup-search-results summary { cursor: pointer; }
-.sup-search-results p { white-space: pre-wrap; overflow-wrap: anywhere; }
-.sup-search-results a { color: var(--orange); }
+.sup-search-mic,
+.sup-search-clear {
+  flex: 0 0 auto; display: flex; background: none; border: none; padding: 0;
+  color: var(--orange); cursor: pointer; opacity: .95;
+}
+.sup-search-mic svg,
+.sup-search-clear svg { width: 22px; height: 22px; display: block; }
+.sup-search-mic.listening {
+  color: #ff4d4d;
+  animation: mic-pulse 1.1s ease-in-out infinite;
+}
+@keyframes mic-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .7; transform: scale(1.08); }
+}
+.sup-search-clear { color: var(--muted); }
+.sup-search-clear:hover { color: #fff; }
+.sup-voice-hint,
+.sup-voice-err {
+  margin: -6px 16px 10px; font-size: 12px; line-height: 1.3;
+}
+.sup-voice-hint { color: var(--orange); }
+.sup-voice-err { color: #ffb4a8; }
+
+.kb-results { padding: 0 16px 20px; display: flex; flex-direction: column; gap: 10px; }
+.kb-status { background: var(--card); border-radius: 14px; padding: 16px; color: var(--muted); font-size: 14px; line-height: 1.4; }
+.kb-status-err { color: #ffb4a8; }
+.kb-status-hint { margin-top: 6px; color: var(--muted2); font-size: 13px; }
+.kb-list { display: flex; flex-direction: column; gap: 8px; }
+.kb-item {
+  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
+  background: var(--card); border: none; border-radius: 14px; padding: 14px;
+  color: #fff; font-family: inherit; cursor: pointer;
+}
+.kb-item-main { flex: 1 1 auto; min-width: 0; }
+.kb-item-tt { font-size: 15px; font-weight: 700; margin-bottom: 2px; }
+.kb-item-sec { font-size: 12px; color: var(--orange); margin-bottom: 4px; }
+.kb-item-sn {
+  font-size: 13px; color: var(--muted); line-height: 1.35;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.sup-ask-agent {
+  width: 100%; border: none; border-radius: 12px; padding: 14px 16px;
+  background: var(--orange); color: #fff; font-size: 14px; font-weight: 600;
+  font-family: inherit; cursor: pointer; text-align: left; line-height: 1.35;
+}
+.kb-sheet { max-height: min(78dvh, 640px); }
+.kb-sheet-section { font-size: 13px; color: var(--orange); margin-top: -4px; }
+.kb-sheet-body {
+  flex: 1 1 auto; overflow-y: auto; max-height: 48dvh; margin: 4px 0 8px;
+  font-size: 14px; line-height: 1.45; color: #e8e8e8; white-space: pre-wrap;
+}
+.kb-sheet-btns { flex-wrap: wrap; }
+.kb-sheet-btns .btn-ghost,
+.kb-sheet-btns .btn-fill { flex: 1 1 140px; }
 
 .sup-suggest { margin: 30px 0 4px; }
 .sup-suggest-tt { padding: 0 20px 15px; font-size: 18px; color: #fff; font-weight: 600; }

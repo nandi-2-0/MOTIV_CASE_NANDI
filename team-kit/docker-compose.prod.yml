@@ -4,6 +4,12 @@ services:
       context: ./app
       args:
         MOTIV_READ_ONLY: "1"
+        # Прод: стенд/агент через nginx /api (или переопределите STAND_URL в .env)
+        REACT_APP_STAND_URL: ${STAND_URL:-/api}
+        REACT_APP_CLIENT_ID: ${CLIENT_ID:-demo}
+        REACT_APP_CLIENT_SECRET: ${CLIENT_SECRET:-demo}
+        REACT_APP_AGENT_URL: ${AGENT_PUBLIC_URL:-/api/chat}
+        REACT_APP_MOTIV_DEMO: ""
     ports: ["127.0.0.1:3011:80"]
     depends_on:
       - agent
