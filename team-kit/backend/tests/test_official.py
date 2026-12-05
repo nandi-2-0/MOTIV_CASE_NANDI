@@ -123,3 +123,24 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/kb/search", params={"q": self.expected_kb_q}, headers=second)
         self.assertEqual(response.json()["results"], [])
         self.assertIsNone(self.app.state.stand.knowledge.search("настройка модема TS-UM9999", "свердловская область"))
+
+    async def test_graph_alias_and_related_source_reach_chat(self):
+        self.app.state.stand.knowledge = KnowledgeExtension()
+        self.expected_kb_q = "Как я могу настроить телефон в качестве модема?"
+        self.kb_results = []
+        headers = await login(self.client, "9000000001")
+        query = "Как раздать вайфай в роуминге?"
+
+        # У запроса нет общих значимых слов с заголовком главной статьи.
+        response = await self.client.post("/chat", headers=headers, json={"message": query})
+        response.raise_for_status()
+        answer = decode_events(response)[1]["text"]
+        self.assertIn("[Источник: сайт МОТИВ]", answer)
+        self.assertIn("[Связанная справка: сайт МОТИВ]", answer)
+
+        result = self.app.state.stand.knowledge.search(query, "свердловская область", precise=True)
+        self.assertEqual(result["title"], self.expected_kb_q)
+        self.assertEqual(result["related"][0]["title"], "Как пользоваться интернетом в роуминге?")
+        self.assertEqual(result["related"][0]["text"], "")
+        simple = self.app.state.stand.knowledge.search("Как раздать вайфай?", "свердловская область", precise=True)
+        self.assertNotIn("related", simple)
