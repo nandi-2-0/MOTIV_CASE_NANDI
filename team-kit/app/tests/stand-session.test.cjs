@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '../src/stand.jsx'), 'utf8')
-  .replace(/^export /gm, '') + '\n;globalThis.api = { getSession, getToken };';
+  .replace(/^export /gm, '') + '\n;globalThis.api = { getSession, getToken, withToken };';
 const KEY = 'motiv_stand_session';
 const STAND_KEY = 'motiv_stand_url';
 const token = 'header.' + Buffer.from(JSON.stringify({ subscriber_number: '9000000001' })).toString('base64url') + '.signature';
@@ -91,4 +91,19 @@ test('ordinary saved sessions keep working, and stale stand sessions are cleared
   const changed = load('https://example.test/', { saved: { ...saved, [STAND_KEY]: 'https://old.test' } });
   assert.equal(changed.api.getSession(), null);
   assert.equal(changed.data.has(KEY), false);
+});
+
+test('payment links keep official credentials on the official payment page only', () => {
+  const { api } = load(`https://example.test/?token=${token}`);
+  const official = 'https://hackathon.motivtelecom.ru/pay/test-payment#token=upstream-token';
+  assert.equal(api.withToken(official, true), official);
+  assert.equal(api.withToken('./pay/demo-payment', true), `https://example.test/api/pay/demo-payment#token=${encodeURIComponent(token)}`);
+  for (const url of [
+    official.replace('hackathon.motivtelecom.ru', 'example.net'),
+    official.replace('/pay/', '/phone/'),
+    official.replace('#token=', '?token='),
+    official + '&extra=value',
+    official.replace('https:', 'http:'),
+  ]) assert.equal(api.withToken(url, true), null);
+  assert.equal(api.withToken(official), null);
 });

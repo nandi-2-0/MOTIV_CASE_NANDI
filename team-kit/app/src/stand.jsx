@@ -266,6 +266,11 @@ export function withToken(url, payment = false) {
   try {
     const base = new URL(STAND_URL ? STAND_URL + '/' : '/', window.location.origin);
     const u = new URL(url, base);
+    if (payment && u.origin === 'https://hackathon.motivtelecom.ru'
+        && !u.username && !u.password && !u.search && /^\/pay\/[A-Za-z0-9_-]+$/.test(u.pathname)) {
+      const fragment = new URLSearchParams(u.hash.slice(1));
+      return fragment.size === 1 && fragment.get('token') ? u.toString() : null;
+    }
     if (!payment && u.origin === 'https://motivtelecom.ru' && !u.username && !u.password && !u.search && !u.hash) {
       return u.toString();
     }

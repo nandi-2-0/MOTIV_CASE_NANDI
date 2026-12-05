@@ -19,13 +19,13 @@ services:
     build:
       context: ./app
       args:
-        MOTIV_READ_ONLY: "1"
+        MOTIV_READ_ONLY: "0"
         # Прод: same-origin /api → агент (oauth, chat, appeals). Не подставлять STAND_URL из .env.
         REACT_APP_STAND_URL: /api
         REACT_APP_AGENT_URL: /api/chat
         REACT_APP_CLIENT_ID: demo
         REACT_APP_CLIENT_SECRET: demo
-        REACT_APP_MOTIV_DEMO: ""
+        REACT_APP_MOTIV_DEMO: "1"
     ports: ["127.0.0.1:3011:80"]
     depends_on:
       agent:
@@ -43,7 +43,8 @@ services:
       dockerfile: backend/Dockerfile
     environment:
       MOTIV_DEMO: "0"
-      MOTIV_OFFICIAL_READ: "1"
+      MOTIV_OFFICIAL_READ: "0"
+      MOTIV_OFFICIAL_FULL: "1"
       MOTIV_OFFICIAL_MODEL: ${MOTIV_OFFICIAL_MODEL:-deepseek}
       # Postgres в этой же compose-сети (сервис db). Пароль — MOTIV_PG_PASSWORD в team-kit/.env на сервере.
       MOTIV_DATABASE_URL: postgresql://motiv:${MOTIV_PG_PASSWORD:-motiv}@db:5432/motiv

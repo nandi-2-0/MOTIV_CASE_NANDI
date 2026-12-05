@@ -47,7 +47,7 @@ docker compose -f docker-compose.prod.yml exec -T db \
 
 health=$(curl -fsS --retry 24 --retry-delay 2 --retry-all-errors \
   http://127.0.0.1:3011/api/health)
-echo "$health" | grep -Eq '"stand"[[:space:]]*:[[:space:]]*"official_read_only"'
+echo "$health" | grep -Eq '"stand"[[:space:]]*:[[:space:]]*"official"'
 echo "$health" | grep -Eq '"appeals"[[:space:]]*:[[:space:]]*true'
 # Маршрут истории есть (без сессии → 401, не 404).
 appeals_code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3011/api/appeals || true)
@@ -68,8 +68,10 @@ from backend.gigachat import GigaChatTrial
 
 
 async def probe():
-    key = Path("/run/secrets/gigachat_api_key").read_text().strip()
-    model = GigaChatTrial(key, "/run/secrets/gigachat_ca")
+    import os
+    secret_dir = Path(os.getenv("MOTIV_SECRETS_DIR", "/run/secrets"))
+    key = (secret_dir / "gigachat_api_key").read_text().strip()
+    model = GigaChatTrial(key, secret_dir / "gigachat_ca")
     async with httpx.AsyncClient(verify=model.ssl_context, timeout=8, trust_env=False, proxy=model.proxy) as client:
         try:
             await model.authorize(client)
