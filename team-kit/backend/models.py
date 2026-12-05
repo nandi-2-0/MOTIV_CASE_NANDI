@@ -257,6 +257,7 @@ _DIRECT_PREFIX = re.compile(
 )
 _BALANCE_WORD = r"бал{1,2}анс"
 _DIRECT_PATTERNS = {
+    "operator": rf"(?:{_HUMAN_HELP}|{_HUMAN})",
     "balance": (
         rf"(?:(?:какой|каков) )?(?:(?:у меня|мой|текущий|сейчас) )*{_BALANCE_WORD}"
         r"(?: (?:у меня|сейчас|на (?:счет[уе]|телефоне|номере)))?"
@@ -283,7 +284,7 @@ _DIRECT_PATTERNS = {
 
 
 def direct_profile_route(message: str) -> Route | None:
-    """Однозначные запросы чтения, полностью покрытые правилами."""
+    """Однозначные запросы чтения и явная просьба соединить с человеком."""
     text = " ".join(_normalize(message).split())
     local_intent = retrieve_intent(message)
     if local_intent:
