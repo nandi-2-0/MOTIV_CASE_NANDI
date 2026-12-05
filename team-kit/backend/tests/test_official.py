@@ -1,12 +1,16 @@
 import unittest
+from copy import deepcopy
+from datetime import timedelta
 from urllib.parse import parse_qs
 
 import httpx
 
 from backend.demo import local_date
+from backend.deepseek import DeepSeekTrial
 from backend.fixtures import fixture_profiles
 from backend.knowledge_extension import KnowledgeExtension
 from backend.main import create_app
+from backend.models import OfflineStrong
 from backend.official import OfficialStand, STAND_URL
 from evaluate import decode_events, login
 
@@ -17,6 +21,7 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.deny_login = False
         self.wrong_owner = False
+        self.fail_profile = False
         self.expected_kb_q = "роуминг"
         self.kb_results = [{"title": "Статья стенда", "text": "Тестовая статья официального API."}]
         transport = httpx.MockTransport(self.upstream)
@@ -44,6 +49,8 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.method, "GET")
         number = request.headers["Authorization"].removeprefix("Bearer remote-")
         if path == "/profile":
+            if self.fail_profile:
+                return httpx.Response(503)
             return httpx.Response(200, json=self.profiles["9000000002" if self.wrong_owner else number])
         self.assertEqual(path, "/kb/search")
         self.assertEqual(request.url.params["q"], self.expected_kb_q)
@@ -73,6 +80,262 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/chat", headers=headers, json={"message": "Подключи пакет 3 ГБ"})
         self.assertIn("Изменение услуг пока недоступно", decode_events(response)[1]["text"])
         self.assertFalse(any(path.startswith(("/services/", "/payment/")) for _, path in self.requests))
+
+    async def test_weak_keyword_match_reaches_provider_but_credentials_stay_local(self):
+        messages = []
+
+        class Provider(OfflineStrong):
+            async def classify(self, message, previous):
+                messages.append(message)
+                intent = "balance" if "пополнил" in message.casefold() else "diagnose"
+                return {"intents": [intent], "yesterday": False, "services": [], "kb_query": "", "needs_review": False}
+
+        app = create_app(
+            official=OfficialStand("team", "test-secret", transport=httpx.MockTransport(self.upstream)),
+            official_model=Provider(),
+        )
+        self.profiles["9000000004"]["billing"]["payment"] = [
+            {"type": "Банковская карта", "sum": "300", "date": "(01.12.26)"},
+        ]
+        async with httpx.AsyncClient(base_url="http://client", transport=httpx.ASGITransport(app=app)) as client:
+            headers = await login(client, "9000000004")
+            for prompt in (
+                "Какой у меня баланс?",
+                "Интернет не работает. Номер 9000000004",
+                "Код 4832, пакет 3 ГБ",
+                "4832",
+                "Пароль 1234 и пакет 3 ГБ",
+                "Вот токен abcdef0123, как проверить связь?",
+                "У меня 230 рублей и код из SMS 4832",
+                "Если гиги кончились, предложи трёшку, но ничего не подключай",
+                "Не подключай пакет. Сколько трафика осталось?",
+            ):
+                await client.post("/chat", headers=headers, json={"message": prompt})
+            self.assertEqual(messages, [])
+            prompt = "Баланс я видел, но после покупки 3 ГБ симка совсем замолчала. Что проверить?"
+            response = await client.post("/chat", headers=headers, json={"message": prompt})
+            self.assertEqual(messages, [prompt])
+            self.assertEqual(app.state.metrics[-1]["route"], "strong")
+            self.assertEqual(app.state.metrics[-1]["intents"], ["diagnose"])
+            self.assertEqual(app.state.metrics[-1]["reason"], 4)
+            self.assertFalse(any(event.get("buttons") for event in decode_events(response)))
+            mixed = "Проверь баланс и разберись со связью"
+            await client.post("/chat", headers=headers, json={"message": mixed})
+            self.assertEqual(messages[-1], mixed)
+            self.assertEqual(app.state.metrics[-1]["intents"], ["diagnose", "balance"])
+            payment = "Пополнил на 300. Деньги не пришли"
+            response = await client.post("/chat", headers=headers, json={"message": payment})
+            self.assertEqual(messages[-1], payment)
+            self.assertEqual(app.state.metrics[-1]["intents"], ["operator"])
+            self.assertEqual(app.state.metrics[-1]["decision"], "handoff")
+            self.assertIn("300,00 ₽", decode_events(response)[1]["text"])
+            self.assertIn("пополнение на эту сумму от 01.12.2026", decode_events(response)[1]["text"])
+
+    async def test_empty_detail_incomplete_profile_and_unavailable_api_are_distinct(self):
+        number = "9000000011"
+        headers = await login(self.client, number)
+        self.profiles[number]["detalization"]["operations"] = []
+
+        async def ask():
+            return decode_events(await self.client.post(
+                "/chat", headers=headers, json={"message": "За что вчера сняли деньги?"}
+            ))[1]["text"]
+
+        self.assertIn("подходящих списаний нет", await ask())
+        self.assertEqual(self.app.state.metrics[-1]["decision"], "self")
+        del self.profiles[number]["detalization"]
+        self.assertIn("не хватает данных в профиле", await ask())
+        self.assertEqual(self.app.state.metrics[-1]["decision"], "handoff")
+        self.fail_profile = True
+        self.assertIn("Не удалось получить подтверждённые данные", await ask())
+        self.assertEqual(self.app.state.metrics[-1]["decision"], "handoff")
+
+    async def test_deepseek_failure_keeps_verified_balance(self):
+        def provider(request):
+            requests.append(request.url.host)
+            if error == "network_error":
+                raise httpx.ConnectError("unavailable")
+            if error == "timeout":
+                raise httpx.ReadTimeout("timeout")
+            if error == "http_429":
+                return httpx.Response(429)
+            return httpx.Response(200, json={
+                "usage": {"prompt_tokens": 70, "completion_tokens": 4},
+                "choices": [{"finish_reason": "stop", "message": {"content": "not-json"}}],
+            })
+
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(provider))
+        app = create_app(
+            official=OfficialStand("team", "test-secret", transport=httpx.MockTransport(self.upstream)),
+            official_model=trial,
+        )
+        async with httpx.AsyncClient(base_url="http://client", transport=httpx.ASGITransport(app=app)) as client:
+            headers = await login(client, "9000000001")
+            for error in ("network_error", "timeout", "http_429", "invalid_output"):
+                with self.subTest(error=error):
+                    requests = []
+                    start = len(self.requests)
+                    response = await client.post("/chat", headers=headers, json={
+                        "message": "Вчера интернет не работал, сегодня уже всё грузится. Покажи баланс",
+                    })
+                    card, = decode_events(response)[1:]
+                    self.assertEqual(card["rows"], [{"label": "Баланс", "value": "133,54 ₽"}])
+                    self.assertFalse(card.get("buttons"))
+                    self.assertEqual(requests, ["api.deepseek.com"])
+                    trace = app.state.metrics[-1]
+                    self.assertEqual(trace["route"], "fallback")
+                    self.assertEqual(trace["calls"][-1]["error"], error)
+                    self.assertEqual(self.requests[start:], [("GET", "/profile")])
+
+    async def test_price_after_cancel_and_confirmation_in_chat_never_create_an_action(self):
+        account = "9000000004"
+        headers = await login(self.client, account)
+        initial = deepcopy(self.profiles[account])
+        start = len(self.requests)
+        response = await self.client.post("/chat", headers=headers, json={
+            "message": "Если пакет кончился, подключи 3 ГБ. Хотя стоп, ничего не подключай, просто скажи цену",
+        })
+        events = decode_events(response)[1:]
+        self.assertIn("230,00 ₽", events[0]["text"])
+        self.assertTrue(all(not event.get("buttons") for event in events))
+        self.assertEqual(self.app.state.metrics[-1]["intents"], ["service_price"])
+        self.assertEqual(self.app.state.metrics[-1]["calls"], [])
+        response = await self.client.post("/chat", headers=headers, json={"message": "Да, подтверждаю, код 1234"})
+        self.assertIn("не выполнено", decode_events(response)[1]["text"])
+        self.assertNotIn("1234", response.text)
+        self.assertEqual(self.app.state.metrics[-1]["calls"], [])
+        self.assertEqual(self.requests[start:], [("GET", "/profile")])
+        self.assertEqual(self.profiles[account], initial)
+        response = await self.client.post("/chat", headers=headers, json={"message": "Подключи пакет 3 ГБ"})
+        self.assertIn("Изменение услуг пока недоступно", decode_events(response)[1]["text"])
+
+    async def test_recent_payment_is_not_matched_against_an_older_payment_with_the_same_amount(self):
+        number = "9000000004"
+        headers = await login(self.client, number)
+        old_date = local_date() - timedelta(days=19)
+        payments = self.profiles[number]["billing"]["payment"] = [
+            {"sum": "300", "date": f"({old_date:%d.%m.%y})"},
+        ]
+        prompt = (
+            "Только что пополнил на 300 через СБП, деньги не пришли. "
+            "У меня уже был платёж на 300 в прошлом месяце"
+        )
+        response = await self.client.post("/chat", headers=headers, json={"message": prompt})
+        answer = decode_events(response)[1]["text"]
+        self.assertIn(f"За {local_date():%d.%m.%Y} в доступной истории нет пополнения", answer)
+        self.assertIn(f"{old_date:%d.%m.%Y} относится к более раннему пополнению", answer)
+        payments.append({"sum": "300", "date": f"({local_date():%d.%m.%y})"})
+        response = await self.client.post("/chat", headers=headers, json={"message": prompt})
+        answer = decode_events(response)[1]["text"]
+        self.assertIn(f"пополнение на эту сумму от {local_date():%d.%m.%Y}", answer)
+        self.assertIn("время из чека", answer)
+
+    async def test_traffic_and_money_are_distinct_with_or_without_balance_context(self):
+        account = "9000000001"
+        traffic_prompts = (
+            "Сколько у меня ещё интернета? Пакеты не подключай",
+            "Сколько интернета осталось?",
+            "Остались ли у меня гигабайты? Ничего не подключай.",
+        )
+        for context in (None, "Какой у меня баланс?"):
+            for prompt in (*traffic_prompts, "Сколько денег осталось?"):
+                with self.subTest(context=context, prompt=prompt):
+                    headers = await login(self.client, account)
+                    if context:
+                        await self.client.post("/chat", headers=headers, json={"message": context})
+                    start = len(self.requests)
+                    response = await self.client.post("/chat", headers=headers, json={"message": prompt})
+                    card, = decode_events(response)[1:]
+                    expected = {"label": "Остаток", "value": "5.25 ГБ"} if prompt in traffic_prompts else {
+                        "label": "Баланс", "value": "133,54 ₽",
+                    }
+                    self.assertEqual(card["rows"], [expected])
+                    self.assertFalse(card.get("buttons"))
+                    self.assertEqual(self.requests[start:], [("GET", "/profile")])
+
+        packs = self.profiles[account]["billing"]["resourcePack"]
+        packs[:] = [row for row in packs if row["unit_name"] != "Гб"]
+        response = await self.client.post("/chat", headers=headers, json={"message": traffic_prompts[0]})
+        card, = decode_events(response)[1:]
+        self.assertIn("Нет данных", card["rows"][0]["value"])
+        self.assertEqual(len(card["rows"]), 1)
+
+    async def test_recovered_connection_does_not_override_balance(self):
+        class Model(OfflineStrong):
+            async def classify(self, message, previous):
+                result = await super().classify(message, previous)
+                result["intents"] = ["balance", "diagnose"]
+                return result
+
+        app = create_app(
+            official=OfficialStand("team", "test-secret", transport=httpx.MockTransport(self.upstream)),
+            official_model=Model(),
+        )
+        async with httpx.AsyncClient(base_url="http://client", transport=httpx.ASGITransport(app=app)) as client:
+            for account, reason, balance in (("9000000001", 1, "133,54 ₽"), ("9000000008", 8, "587,41 ₽")):
+                for prompt in (
+                    "Вчера интернет не работал, сегодня уже всё грузится. Покажи баланс",
+                    "Раньше сеть пропадала, теперь всё открывается. Сколько денег на счёте?",
+                    "Вчера работало, сейчас нет, на балансе деньги есть",
+                ):
+                    with self.subTest(reason=reason, prompt=prompt):
+                        headers = await login(client, account)
+                        start = len(self.requests)
+                        response = await client.post("/chat", headers=headers, json={"message": prompt})
+                        event, = decode_events(response)[1:]
+                        trace = app.state.metrics[-1]
+                        self.assertEqual(trace["classified_intents"], ["balance", "diagnose"])
+                        if prompt.startswith("Вчера работало"):
+                            self.assertEqual(trace["reason"], reason)
+                            self.assertEqual(event["type"], "message")
+                        else:
+                            self.assertIsNone(trace["reason"])
+                            self.assertEqual(event["rows"], [{"label": "Баланс", "value": balance}])
+                        self.assertEqual(self.requests[start:], [("GET", "/profile")])
+                        self.assertFalse(any(button["kind"] == "service" for button in event.get("buttons", [])))
+
+    async def test_payment_lookup_distinguishes_amount_date_duplicates_and_missing_history(self):
+        account = "9000000004"
+        billing = self.profiles[account]["billing"]
+        today = local_date()
+        yesterday = today - timedelta(days=1)
+        old = {"sum": "300", "date": f"({yesterday:%d.%m.%y})"}
+        new = {"sum": "300", "date": f"({today:%d.%m.%y})"}
+        other = dict(new, sum="301")
+        for prompt in (
+            "Только что перевёл 300 ₽ через СБП. В истории уже есть старый платёж на 300. Новый пришёл",
+            "Перевёл 300 ₽ через СБП. Это было пару минут назад. Сегодняшнее зачисление видно?",
+        ):
+            headers = await login(self.client, account)
+            for records, signal in (
+                ([old, other], "нет пополнения"),
+                ([old, new, other], "есть пополнение"),
+                ([old, new, new, other], "время указано в чеке"),
+                (None, "История пополнений в профиле недоступна"),
+            ):
+                with self.subTest(prompt=prompt, records=records):
+                    billing["payment"] = records
+                    start = len(self.requests)
+                    response = await self.client.post("/chat", headers=headers, json={"message": prompt})
+                    event, = decode_events(response)[1:]
+                    self.assertEqual(event["type"], "message")
+                    self.assertIn(signal, event["text"])
+                    self.assertIn("300,00 ₽", event["text"])
+                    self.assertNotIn("301", event["text"])
+                    if records is not None:
+                        self.assertIn(f"{today:%d.%m.%Y}", event["text"])
+                    if records == [old, other]:
+                        self.assertIn(f"{yesterday:%d.%m.%Y}", event["text"])
+                    self.assertFalse(event.get("buttons"))
+                    self.assertEqual(self.requests[start:], [("GET", "/profile")])
+            billing["payment"] = [old, new]
+            response = await self.client.post("/chat", headers=headers, json={"message": "А новый пришёл?"})
+            self.assertIn(f"{today:%d.%m.%Y}", decode_events(response)[1]["text"])
+            response = await self.client.post("/chat", headers=headers, json={
+                "message": "Вчера пополнил на 300 ₽. Вчерашняя запись есть ли в истории пополнений?",
+            })
+            self.assertIn(f"{yesterday:%d.%m.%Y}", decode_events(response)[1]["text"])
+            self.assertNotIn(f"{today:%d.%m.%Y}", decode_events(response)[1]["text"])
 
     async def test_team_rejection_and_wrong_owner_fail_closed(self):
         self.deny_login = True

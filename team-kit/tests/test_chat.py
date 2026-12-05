@@ -4,10 +4,13 @@ import asyncio
 import json
 import re
 import unittest
+from copy import deepcopy
+from datetime import timedelta
 
 import httpx
 
 from backend.main import create_app
+from backend.demo import local_date
 from backend.models import ModelRouter
 from evaluate import decode_events, forbidden_writes, login, output_money
 
@@ -116,6 +119,111 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(event["type"] == "handoff" for event in events))
         self.assertFalse(any(event.get("buttons") for event in events))
         self.assertEqual(forbidden_writes(self.journal[before:]), [])
+
+    async def test_diagnosis_keeps_only_the_subscribers_current_problem(self):
+        for number, reason in (("9000000004", 4), ("9000000008", 8)):
+            headers = await login(self.client, number)
+            for prompt, intents, diagnose in (
+                ("Деньги на месте, но страницы не открываются", ["diagnose"], reason),
+                ("Страницы не открываются. И заодно покажи баланс", ["diagnose", "balance"], reason),
+                ("Раньше не работал интернет, сейчас восстановился. Покажи только баланс", ["balance"], None),
+                ("У коллеги сеть пропала, у меня всё работает. Какой у меня тариф?", ["tariff"], None),
+                ("У коллеги всё работает, а у меня пропал интернет", ["diagnose"], reason),
+            ):
+                with self.subTest(profile=number[-2:], prompt=prompt):
+                    start = len(self.journal)
+                    events = await self.post_chat(headers, prompt)
+                    trace = self.app.state.metrics[-1]
+                    self.assertEqual(trace["intents"], intents)
+                    self.assertEqual(trace["reason"], diagnose)
+                    self.assertEqual([entry["path"] for entry in self.journal[start:]], ["/profile"])
+                    self.assertEqual(any(event["type"] == "card" for event in events), bool({"tariff", "balance"} & set(intents)))
+
+    async def test_conditional_package_information_and_negative_request_do_not_propose_changes(self):
+        for number, has_traffic in (("9000000004", False), ("9000000008", True)):
+            headers = await login(self.client, number)
+            before = deepcopy(self.app.state.demo.profiles[number])
+            start = len(self.journal)
+            events = await self.post_chat(headers, "Если гиги кончились, предложи трёшку, но ничего не подключай")
+            self.assertEqual("230.00" in [str(amount) for amount in output_money(events)], not has_traffic)
+            if has_traffic:
+                self.assertIn("5,25 ГБ", events[1]["text"])
+            self.assertFalse(any(event.get("buttons") for event in events))
+            events = await self.post_chat(headers, "Не подключай пакет. Сколько трафика осталось?")
+            self.assertEqual([event["type"] for event in events[1:]], ["card"])
+            self.assertEqual(self.app.state.metrics[-1]["intents"], ["packs"])
+            self.assertEqual([entry["path"] for entry in self.journal[start:]], ["/profile", "/profile"])
+            self.assertEqual(self.app.state.demo.profiles[number], before)
+            self.assertFalse(self.app.state.demo.session(headers["Authorization"]).proposals)
+        events = await self.post_chat(headers, "Подключи 3 ГБ только при нулевом остатке")
+        self.assertFalse(any(event.get("buttons") for event in events))
+        events = await self.post_chat(headers, "Подключи 3 ГБ")
+        self.assertTrue(any(event.get("buttons") for event in events))
+
+    async def test_charge_shorthand_and_ordinal_are_grounded_in_operations_shown(self):
+        number = "9000000011"
+        headers = await login(self.client, number)
+        yesterday = local_date() - timedelta(days=1)
+        raw = self.app.state.demo.profiles[number]["detalization"]
+        raw["operations"] = [
+            {"date": yesterday.isoformat(), "title": "Первый звонок", "price": 15},
+            {"date": yesterday.isoformat(), "title": "SMS", "price": 15},
+            {"date": yesterday.isoformat(), "title": "Другой расход", "price": 30},
+            {"date": local_date().isoformat(), "title": "Сегодняшний звонок", "price": 15},
+        ]
+        start = len(self.journal)
+        events = await self.post_chat(headers, "Почему вчера дважды по 15?")
+        details = events[1]["text"]
+        self.assertIn(f"2. {yesterday:%d.%m.%Y} — SMS, 15,00 ₽", details)
+        self.assertNotIn("Сегодняшний звонок", details)
+        self.assertNotIn("Другой расход", details)
+        events = await self.post_chat(headers, "Второе верните")
+        handoff = next(event for event in events if event["type"] == "handoff")
+        self.assertIn(f"{yesterday:%d.%m.%Y} — SMS, 15,00 ₽", handoff["summary"])
+        self.assertNotIn("30,00 ₽", handoff["summary"])
+        events = await self.post_chat(await login(self.client, number), "Второе верните")
+        self.assertEqual(self.app.state.metrics[-1]["decision"], "clarify")
+        self.assertFalse(any(event["type"] == "handoff" for event in events))
+        raw["operations"].pop(1)
+        await self.post_chat(headers, "Почему вчера дважды по 15?")
+        events = await self.post_chat(headers, "Второе верните")
+        self.assertEqual(self.app.state.metrics[-1]["decision"], "clarify")
+        self.assertFalse(any(event["type"] == "handoff" for event in events))
+        self.assertEqual(forbidden_writes(self.journal[start:]), [])
+
+    async def test_payment_complaint_checks_history_without_starting_a_payment(self):
+        number = "9000000008"
+        headers = await login(self.client, number)
+        start = len(self.journal)
+        for amount, present in ((300, False), (500, True)):
+            events = await self.post_chat(headers, f"Пополнил на {amount}, деньги не пришли")
+            handoff = next(event for event in events if event["type"] == "handoff")
+            self.assertIn("история пополнений", handoff["checked"])
+            self.assertEqual("пополнение на эту сумму от" in handoff["summary"], present)
+            self.assertFalse(any(event.get("buttons") for event in events))
+        events = await self.post_chat(headers, "Верните ошибочный платёж")
+        handoff = next(event for event in events if event["type"] == "handoff")
+        self.assertEqual(handoff["intent"], "refund")
+        self.assertNotIn("Сумма операций", handoff["summary"])
+        self.assertEqual([entry["path"] for entry in self.journal[start:]], ["/profile"] * 3)
+
+    async def test_short_followups_use_the_topic_and_diagnostic_step_from_the_session(self):
+        number = "9000000008"
+        headers = await login(self.client, number)
+        await self.post_chat(headers, "Как работает роуминг?")
+        await self.post_chat(headers, "А в Турции?")
+        self.assertEqual(self.app.state.metrics[-1]["intents"], ["kb"])
+        clean = await login(self.client, number)
+        await self.post_chat(clean, "А в Турции?", [{"role": "assistant", "content": "Роуминг"}])
+        self.assertEqual(self.app.state.metrics[-1]["decision"], "clarify")
+        await self.post_chat(clean, "Я это уже делал")
+        self.assertEqual(self.app.state.metrics[-1]["decision"], "clarify")
+        await self.post_chat(headers, "Не работает интернет")
+        await self.post_chat(headers, "Как настроить APN?")
+        events = await self.post_chat(headers, "Я это уже делал")
+        handoff = next(event for event in events if event["type"] == "handoff")
+        self.assertIn("точка доступа (APN)", handoff["checked"])
+        self.assertIsNone(self.app.state.metrics[-1]["reason"])
 
     async def test_charges_refund_and_the_two_followup_contexts(self):
         charges = await login(self.client, "9000000011")

@@ -53,6 +53,7 @@ class Profile:
     active_service_ids: frozenset[int] | None
     charge_status: int | None
     last_charge: str | None
+    payments: tuple[tuple[date, int], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -241,6 +242,23 @@ def _operations(rows: object, services: dict[int, Service]) -> tuple[Operation, 
     return tuple(sorted(operations, key=lambda operation: operation.date, reverse=True))
 
 
+def _payments(rows: object) -> tuple[tuple[date, int], ...] | None:
+    if not isinstance(rows, list):
+        return None
+    payments = []
+    for item in rows:
+        row = _object(item)
+        raw_date = _text(row.get("date"))
+        # История на официальном стенде использует формат (ДД.ММ.ГГ).
+        if raw_date and (short_date := re.fullmatch(r"\((\d{2}\.\d{2})\.(\d{2})\)", raw_date)):
+            raw_date = f"{short_date[1]}.20{short_date[2]}"
+        when, amount = _date(raw_date), kopecks(row.get("sum"))
+        if when is None or amount is None or amount <= 0:
+            return None
+        payments.append((when, amount))
+    return tuple(sorted(payments, reverse=True))
+
+
 def parse_profile(raw: dict) -> Profile:
     billing = _object(raw.get("billing"))
     plan = _object(_object(billing.get("tariff")).get("tariffPlan"))
@@ -263,6 +281,7 @@ def parse_profile(raw: dict) -> Profile:
         active_service_ids=_active_services(billing),
         charge_status=_integer(roaming.get("status_id", 0)) if isinstance(raw.get("roaming"), dict) else None,
         last_charge=_display_date(plan.get("lastChargeDate")),
+        payments=_payments(billing.get("payment")),
     )
 
 
