@@ -740,3 +740,80 @@ button { font-family: inherit; }
 .appeal-bubble-t {
   display: block; margin-top: 6px; font-size: 11px; color: var(--muted2);
 }
+
+/* ---------- Офисы на карте ---------- */
+.offices-screen {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+}
+.offices-tools { padding: 0 16px 10px; display: flex; flex-direction: column; gap: 8px; }
+.offices-chips {
+  display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px;
+}
+.offices-chips::-webkit-scrollbar { display: none; }
+.offices-chip {
+  flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid var(--line); background: var(--card); color: #ddd;
+  border-radius: 999px; padding: 7px 12px; font: inherit; font-size: 13px; font-weight: 600;
+  cursor: pointer;
+}
+.offices-chip.is-on { background: var(--orange); border-color: var(--orange); color: #fff; }
+.offices-note { color: #ffb4a8; font-size: 12px; }
+.offices-map { flex: 0 0 38%; min-height: 190px; }
+.offices-leaflet, .offices-map .leaflet-container {
+  height: 100%; width: 100%; background: #1c1c1c; font: inherit;
+}
+.offices-map .leaflet-container img { max-width: none; }
+.offices-map .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.92) contrast(0.9);
+}
+.offices-list { scrollbar-width: none; }
+.offices-list::-webkit-scrollbar { width: 0; height: 0; }
+.offices-map .leaflet-attribution-flag { display: none; }
+.offices-map .leaflet-control-attribution {
+  background: rgba(22, 22, 22, 0.82); color: #9a9a9a; font-size: 10px;
+}
+.offices-map .leaflet-control-attribution a { color: #cfcfcf; }
+.office-pin { background: transparent; border: none; }
+.office-pin span {
+  display: block; width: 14px; height: 14px; border-radius: 50%;
+  background: var(--orange); border: 2px solid #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+.office-pin span.is-on { width: 18px; height: 18px; margin: -2px 0 0 -2px; }
+.office-pin-user span { background: #4da3ff; }
+.offices-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 8px 16px 16px; }
+.offices-count { color: var(--muted); font-size: 12px; margin: 2px 2px 8px; }
+.offices-empty {
+  background: var(--card); border-radius: 14px; padding: 14px; color: var(--muted); font-size: 14px;
+}
+.office-card { background: var(--card); border-radius: 14px; margin-bottom: 8px; overflow: hidden; }
+.office-card.is-on { outline: 1px solid var(--orange); }
+.office-card-main {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+  width: 100%; text-align: left; background: none; border: none; color: inherit;
+  font: inherit; padding: 12px 14px; cursor: pointer;
+}
+.office-card-top { display: flex; width: 100%; justify-content: space-between; gap: 8px; }
+.office-card-city { font-size: 15px; font-weight: 700; }
+.office-card-km { color: var(--muted); font-size: 12px; font-weight: 600; }
+.office-card-addr { color: #d7d7d7; font-size: 13px; line-height: 1.35; }
+.office-card-status { font-size: 12px; font-weight: 600; color: #ffb4a8; }
+.office-card-status.is-open { color: #7ddea0; }
+.office-card-more { padding: 0 14px 12px; }
+.office-hours { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.office-hours-row { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; color: #cfcfcf; }
+.office-services { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.office-services span {
+  background: var(--inner); border-radius: 999px; padding: 4px 8px; font-size: 11px; color: #ddd;
+}
+.office-actions { display: flex; gap: 8px; }
+.office-action {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 40px; border-radius: 10px; background: var(--orange); color: #fff;
+  text-decoration: none; font-size: 14px; font-weight: 700;
+}
+.office-action:last-child { background: var(--inner); color: #fff; }
+.offices-source {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  color: var(--muted2); font-size: 12px; margin: 8px 0 4px;
+}
