@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Поддержка — Мотив</title>
+<style>
+* { box-sizing: border-box; }
+:root {
+  --bg: #161616; --card: #262626; --text: #ffffff; --muted: #9a9a9a;
+  --muted2: #8a8a8a; --orange: #f37021;
+}
+html, body { margin: 0; padding: 0; height: 100%; }
+body {
+  font-family: -apple-system, "Roboto", "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif;
+  background: #000; color: var(--text); -webkit-font-smoothing: antialiased;
+}
+button { font-family: inherit; }
+.stage { min-height: 100dvh; display: flex; justify-content: center; }
+.frame { width: 100%; background: var(--bg); }
+.screen {
+  width: 100%; height: 100dvh; background: var(--bg);
+  position: relative; display: flex; flex-direction: column; overflow: hidden;
+}
+@media (min-width: 1024px) {
+  body { background: radial-gradient(120% 80% at 50% 0%, #f5f5f7, #e3e4e8); }
+  .stage { align-items: center; padding: 24px 20px; }
+  .frame {
+    width: auto; height: min(860px, calc(100dvh - 48px)); background: #0a0a0a;
+    padding: 13px; border-radius: 48px;
+    box-shadow: 0 30px 60px -22px rgba(20, 20, 30, .55), inset 0 0 0 2px #2b2b2b;
+    display: flex;
+  }
+  .screen { height: 100%; width: auto; aspect-ratio: 390 / 812; border-radius: 36px; }
+}
+.screen-body { flex: 1 1 auto; overflow-y: auto; scrollbar-width: none; }
+.screen-body::-webkit-scrollbar { width: 0; height: 0; }
+.statusbar, .topbar, .tabbar { flex: 0 0 auto; }
+.statusbar { display: flex; align-items: center; justify-content: space-between; padding: 11px 18px 6px; font-size: 13px; }
+.sb-l { display: flex; align-items: center; gap: 7px; }
+.clk { font-weight: 600; letter-spacing: .2px; }
+.sb-l .ic-t { width: 15px; height: 15px; }
+.sb-r { display: flex; align-items: center; gap: 7px; }
+.sb-r .ic-s { width: 18px; height: 12px; }
+.sb-r .ic-w { width: 19px; height: 13px; }
+.sb-r .ic-b { width: 31px; height: 13px; }
+.tabbar { display: flex; border-top: 1px solid #242424; background: var(--bg); padding: 9px 0 11px; }
+.tab {
+  flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px;
+  color: var(--muted2); font-size: 11px; background: none; border: none; cursor: pointer;
+}
+.tab svg { width: 24px; height: 24px; }
+.tab.active { color: var(--orange); }
+.topbar { display: flex; align-items: center; justify-content: center; padding: 6px 16px 14px; position: relative; }
+.topbar-title { font-size: 18px; font-weight: 600; }
+.sup-search {
+  margin: 0 16px 14px; display: flex; align-items: center; gap: 10px;
+  background: var(--card); border-radius: 14px; padding: 12px 14px;
+}
+.sup-search-ic { width: 20px; height: 20px; flex: 0 0 auto; }
+.sup-search-input {
+  flex: 1 1 auto; min-width: 0; background: transparent; border: none; outline: none;
+  color: var(--text); font-size: 14px; font-family: inherit; padding: 0; cursor: default;
+}
+.sup-search-input::placeholder { color: var(--muted); }
+.sup-search-mic { flex: 0 0 auto; display: flex; background: none; border: none; padding: 0; color: var(--orange); }
+.sup-search-mic svg { width: 22px; height: 22px; }
+.sup-suggest { margin: 0 0 4px; }
+.sup-suggest-tt { padding: 0 16px 10px; font-size: 14px; color: #cfcfcf; }
+.sup-suggest-row {
+  overflow-x: auto; padding: 0 0 4px;
+  scrollbar-width: none; -webkit-overflow-scrolling: touch;
+}
+.sup-suggest-row::-webkit-scrollbar { display: none; }
+.sup-suggest-track {
+  display: flex; gap: 10px; width: max-content; min-width: 100%;
+  box-sizing: border-box; padding: 0 16px;
+}
+.sup-chip {
+  flex: 0 0 auto; width: 168px; min-height: 118px; border-radius: 16px; border: none;
+  background: var(--card); color: #fff; text-align: left; padding: 14px; position: relative;
+  font-family: inherit; display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+}
+.sup-chip-text { font-size: 14px; font-weight: 600; line-height: 1.3; padding-right: 18px; }
+.sup-chip-mark { position: absolute; top: 12px; right: 12px; width: 22px; height: 22px; }
+.sup-chip-topup { background: var(--orange); width: 178px; min-height: 124px; }
+.sup-chip-topup .sup-chip-text { padding-right: 0; font-size: 15px; font-weight: 700; }
+.sup-chip-foot { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; }
+.sup-chip-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  background: #1a1a1a; color: #fff; border-radius: 10px; padding: 8px 14px; font-size: 13px; font-weight: 600;
+}
+.sup-chip-wallet { width: 44px; height: 44px; flex: 0 0 auto; }
+.row {
+  display: flex; align-items: center; gap: 14px; background: var(--card);
+  border-radius: 16px; margin: 12px 16px 0; padding: 16px;
+}
+.row-ic { flex: 0 0 auto; width: 44px; height: 44px; border-radius: 50%; background: #2f2f2f; display: flex; align-items: center; justify-content: center; }
+.row-ic svg { width: 22px; height: 22px; }
+.row-tt { font-size: 16px; font-weight: 700; }
+.row-sub { color: var(--muted); font-size: 13px; margin-top: 3px; line-height: 1.3; }
+.version { text-align: center; color: var(--muted2); font-size: 13px; margin: 22px 0 16px; }
+</style>
+</head>
+<body>
+<div class="stage"><div class="frame"><div class="screen">
+  <div class="statusbar">
+    <div class="sb-l"><span class="clk" id="clk">12:00</span>
+      <svg class="ic-t" viewBox="0 0 16 16" fill="#cfcfcf"><path d="M15 2 1.4 7.1l3.7 1.3L13 4.2l-6.4 6.8.2 3.1 2.1-2.4L15 14z"/></svg>
+    </div>
+    <div class="sb-r">
+      <svg class="ic-s" viewBox="0 0 18 12" fill="#fff"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0.5" width="3" height="11.5" rx="1"/></svg>
+      <svg class="ic-w" viewBox="0 0 20 14" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 6a10 10 0 0 1 15 0"/><path d="M5.6 8.7a5.6 5.6 0 0 1 8.8 0"/><circle cx="10" cy="11.5" r="1.1" fill="#fff" stroke="none"/></svg>
+      <svg class="ic-b" viewBox="0 0 33 14"><rect x="0.8" y="1" width="27" height="12" rx="3.6" fill="none" stroke="#fff" stroke-width="1.2"/><rect x="29.2" y="4.3" width="2.4" height="5.4" rx="1" fill="#fff"/><text x="14.3" y="10.4" font-size="8.2" text-anchor="middle" fill="#fff" font-weight="700">54</text></svg>
+    </div>
+  </div>
+  <div class="screen-body">
+    <div class="topbar"><div class="topbar-title">Поддержка</div></div>
+    <div class="sup-search">
+      <svg class="sup-search-ic" viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16.2 16.2 20 20"/></svg>
+      <input class="sup-search-input" type="search" placeholder="Поиск по вопросам, тарифам и услугам..." readonly tabindex="-1" />
+      <button type="button" class="sup-search-mic" disabled aria-label="Голосовой поиск">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M6.5 11.5a5.5 5.5 0 0 0 11 0"/><path d="M12 17v3.5"/></svg>
+      </button>
+    </div>
+    <div class="sup-suggest">
+      <div class="sup-suggest-tt">Возможно, вы ищете:</div>
+      <div class="sup-suggest-row">
+        <div class="sup-suggest-track">
+        <div class="sup-chip sup-chip-topup">
+          <div class="sup-chip-text">Не хватает 100,6 ₽ до списания по тарифу</div>
+          <div class="sup-chip-foot">
+            <span class="sup-chip-btn">Пополнить</span>
+            <svg class="sup-chip-wallet" viewBox="0 0 48 48" fill="none"><rect x="4" y="12" width="36" height="26" rx="5" fill="#fff" fill-opacity=".95"/><path d="M4 18h36" stroke="#f37021" stroke-width="3"/><rect x="28" y="24" width="16" height="12" rx="3" fill="#f37021"/><circle cx="36" cy="30" r="2.2" fill="#fff"/></svg>
+          </div>
+        </div>
+        <div class="sup-chip">
+          <div class="sup-chip-text">Проверить 15 подключенных услуг</div>
+          <svg class="sup-chip-mark" viewBox="0 0 24 24" fill="none" stroke="#f37021" stroke-width="1.7" stroke-linecap="round"><path d="M8 6h10M8 12h10M8 18h10"/><circle cx="5" cy="6" r="1.2" fill="#f37021" stroke="none"/><circle cx="5" cy="12" r="1.2" fill="#f37021" stroke="none"/><circle cx="5" cy="18" r="1.2" fill="#f37021" stroke="none"/></svg>
+        </div>
+        <div class="sup-chip">
+          <div class="sup-chip-text">Проблемы с интернетом</div>
+          <svg class="sup-chip-mark" viewBox="0 0 24 24" fill="none" stroke="#f37021" stroke-width="1.7" stroke-linecap="round"><path d="M4.5 10.5a10 10 0 0 1 15 0"/><path d="M7.5 13.5a5.8 5.8 0 0 1 9 0"/><circle cx="12" cy="17.2" r="1.2" fill="#f37021" stroke="none"/></svg>
+        </div>
+        </div>
+      </div>
+    </div>
+    <div class="row"><div class="row-ic"><svg viewBox="0 0 24 24" fill="none" stroke="#f37021" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6h15v9.5h-9.5l-3 2.8v-2.8h-2.5z"/></svg></div><div><div class="row-tt">Чат с ассистентом</div><div class="row-sub">Ответы на вопросы по сервисам и услугам Мотив</div></div></div>
+    <div class="row"><div class="row-ic"><svg viewBox="0 0 24 24" fill="none" stroke="#f37021" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="6" width="17" height="12" rx="2.5"/><path d="M4 7.5l8 5.5 8-5.5"/></svg></div><div><div class="row-tt">Мои обращения</div><div class="row-sub">История Ваших обращений</div></div></div>
+    <div class="row"><div class="row-ic"><svg viewBox="0 0 24 24" fill="none" stroke="#f37021" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4.5 4 6.5v13l5-2 6 2 5-2v-13l-5 2-6-2z"/><path d="M9 4.5v13M15 6.5v13"/></svg></div><div><div class="row-tt">Офисы на карте</div><div class="row-sub">Для самых важных операций</div></div></div>
+    <div class="row"><div class="row-ic"><svg viewBox="0 0 24 24" fill="none" stroke="#f37021" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4.8c-.9 0-1.7.8-1.6 1.7C5 13.8 10.2 19 17.5 19.6c.9.1 1.7-.7 1.7-1.6v-2.3c0-.5-.3-.9-.8-1l-3-.7c-.4-.1-.9 0-1.2.4l-1 1.2c-2.3-1.2-4.2-3.1-5.4-5.4l1.2-1c.3-.3.5-.8.4-1.2l-.7-3c-.1-.5-.6-.9-1.1-.9z"/></svg></div><div><div class="row-tt">Позвонить в поддержку</div><div class="row-sub">Бесплатно при нахождении на территории РФ</div></div></div>
+    <div class="row"><div class="row-ic"><svg viewBox="0 0 24 24" fill="none" stroke="#f37021" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10.5l3.2-5.6c1 0 1.9.7 1.9 1.7l-.8 3.4h5.4c1 0 1.8 1 1.5 2l-1.6 5.4c-.2.7-.8 1.1-1.5 1.1H7"/><rect x="3.5" y="10.5" width="3.5" height="8.5" rx="1"/></svg></div><div><div class="row-tt">Поделиться своим мнением</div><div class="row-sub">Помогите нам стать лучше для Вас</div></div></div>
+    <div class="version">Тестовый стенд ENIGMA HACK</div>
+  </div>
+  <nav class="tabbar">
+    <button class="tab" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 11.5 12 4l8.5 7.5"/><path d="M5.5 10.2v9.3h13v-9.3"/></svg><span>Главная</span></button>
+    <button class="tab" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 20v-6.5"/><path d="M12 20V5.5"/><path d="M18 20v-4"/></svg><span>Тариф</span></button>
+    <button class="tab" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="6.5" width="17" height="12" rx="3"/><path d="M14.5 12.5h6"/><circle cx="15.2" cy="12.5" r="1.1" fill="currentColor" stroke="none"/></svg><span>Расходы</span></button>
+    <button class="tab active" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5h15v9h-8.5l-3.5 3v-3h-3z"/><circle cx="9.2" cy="11" r="1" fill="currentColor" stroke="none"/><circle cx="12" cy="11" r="1" fill="currentColor" stroke="none"/><circle cx="14.8" cy="11" r="1" fill="currentColor" stroke="none"/></svg><span>Поддержка</span></button>
+  </nav>
+</div></div></div>
+<script>
+(function(){function fmt(){var d=new Date();return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');}var el=document.getElementById('clk');el.textContent=fmt();setInterval(function(){el.textContent=fmt();},1000);})();
+</script>
+</body>
+</html>

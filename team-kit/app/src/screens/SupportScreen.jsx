@@ -1,0 +1,215 @@
+import React from 'react';
+import {
+  FiSearch,
+  FiMic,
+  FiList,
+  FiWifi,
+  FiRepeat,
+  FiMessageSquare,
+  FiMail,
+  FiMap,
+  FiPhone,
+  FiThumbsUp,
+} from 'react-icons/fi';
+
+const SOON_DAYS = 3;
+const ACCENT = '#f37021';
+
+const money = (x) =>
+  Number(x).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+
+function servicesWord(n) {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return 'услуга';
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'услуги';
+  return 'услуг';
+}
+
+function parseRuDate(s) {
+  if (!s || typeof s !== 'string') return null;
+  const m = s.trim().match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+  if (!m) return null;
+  const d = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function startOfDay(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+/** Списание «скоро»: ближайшие SOON_DAYS дней или абонплата уже не списана. */
+function isChargeSoon(profile, plan) {
+  if (profile?.roaming?.status_id === 3) return true;
+  const next =
+    parseRuDate(plan?.nextChargeDate) ||
+    (profile?.roaming?.charge_date ? new Date(profile.roaming.charge_date) : null);
+  if (!next || Number.isNaN(next.getTime())) return false;
+  const today = startOfDay(new Date());
+  const charge = startOfDay(next);
+  const diffDays = Math.round((charge - today) / 86400000);
+  return diffDays >= 0 && diffDays <= SOON_DAYS;
+}
+
+function shortfallInfo(profile) {
+  if (!profile) return null;
+  const b = profile.billing || {};
+  const plan = (b.tariff && b.tariff.tariffPlan) || {};
+  const balance = (b.balance || []).reduce((s, x) => s + (Number(x.sum) || 0), 0);
+  const abon = Number(profile.roaming?.tariff?.constructor?.abon);
+  if (!Number.isFinite(abon) || abon <= 0) return null;
+  if (!isChargeSoon(profile, plan)) return null;
+  const need = abon - balance;
+  if (need <= 0) return null;
+  return { need };
+}
+
+const iconProps = {
+  size: 22,
+  color: ACCENT,
+  strokeWidth: 1.75,
+  style: { flexShrink: 0 },
+  'aria-hidden': true,
+};
+
+export default function SupportScreen({ profile, onOpenChat, onTopUp, onOpenServices }) {
+  const shortfall = shortfallInfo(profile);
+  const services = (profile?.billing?.services?.service || []).filter((s) => !s.is_blocked);
+  const servicesCount = services.length;
+
+  return (
+    <div className="screen-body">
+      <div className="topbar">
+        <div className="topbar-title">Поддержка</div>
+      </div>
+
+      <div className="sup-search" aria-disabled="true">
+        <FiSearch
+          className="sup-search-ic"
+          size={20}
+          color="#9a9a9a"
+          strokeWidth={1.8}
+          style={{ flexShrink: 0 }}
+          aria-hidden="true"
+        />
+        <input
+          className="sup-search-input"
+          type="search"
+          placeholder="Поиск по вопросам, тарифам и услугам..."
+          readOnly
+          tabIndex={-1}
+          aria-label="Поиск (скоро)"
+        />
+        <button
+          type="button"
+          className="sup-search-mic"
+          aria-label="Голосовой поиск (скоро)"
+          disabled
+        >
+          <FiMic size={20} strokeWidth={1.8} style={{ flexShrink: 0 }} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="sup-suggest">
+        <div className="sup-suggest-tt">Возможно, вы ищете:</div>
+        <div className="sup-suggest-row">
+          <div className="sup-suggest-track">
+            {shortfall && (
+              <button type="button" className="sup-chip sup-chip-topup" onClick={onTopUp}>
+                <div className="sup-chip-text">
+                  Не хватает {money(shortfall.need)} ₽ до списания по тарифу
+                </div>
+                <div className="sup-chip-foot">
+                  <span className="sup-chip-btn">Пополнить</span>
+                  <svg
+                    className="sup-chip-wallet"
+                    width="36"
+                    height="36"
+                    viewBox="0 0 48 48"
+                    fill="none"
+                    style={{ flexShrink: 0 }}
+                    aria-hidden="true"
+                  >
+                    <rect x="4" y="12" width="36" height="26" rx="5" fill="#fff" fillOpacity=".95" />
+                    <path d="M4 18h36" stroke="#f37021" strokeWidth="3" />
+                    <rect x="28" y="24" width="16" height="12" rx="3" fill="#f37021" />
+                    <circle cx="36" cy="30" r="2.2" fill="#fff" />
+                  </svg>
+                </div>
+              </button>
+            )}
+
+            <button type="button" className="sup-chip" onClick={onOpenServices}>
+              <div className="sup-chip-text">
+                Проверить {servicesCount} подключенных {servicesWord(servicesCount)}
+              </div>
+              <FiList className="sup-chip-mark" {...iconProps} />
+            </button>
+
+            <div className="sup-chip" aria-hidden="true">
+              <div className="sup-chip-text">Проблемы с интернетом</div>
+              <FiWifi className="sup-chip-mark" {...iconProps} />
+            </div>
+
+            <div className="sup-chip" aria-hidden="true">
+              <div className="sup-chip-text">Смена тарифа</div>
+              <FiRepeat className="sup-chip-mark" {...iconProps} />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="row" style={{ cursor: 'pointer' }} onClick={onOpenChat}>
+        <div className="row-ic">
+          <FiMessageSquare {...iconProps} />
+        </div>
+        <div>
+          <div className="row-tt">Чат с ассистентом</div>
+          <div className="row-sub">Ответы на вопросы по сервисам и услугам Мотив</div>
+        </div>
+      </div>
+
+      <div className="row">
+        <div className="row-ic">
+          <FiMail {...iconProps} />
+        </div>
+        <div>
+          <div className="row-tt">Мои обращения</div>
+          <div className="row-sub">История Ваших обращений</div>
+        </div>
+      </div>
+
+      <div className="row">
+        <div className="row-ic">
+          <FiMap {...iconProps} />
+        </div>
+        <div>
+          <div className="row-tt">Офисы на карте</div>
+          <div className="row-sub">Для самых важных операций</div>
+        </div>
+      </div>
+
+      <div className="row">
+        <div className="row-ic">
+          <FiPhone {...iconProps} />
+        </div>
+        <div>
+          <div className="row-tt">Позвонить в поддержку</div>
+          <div className="row-sub">Бесплатно при нахождении на территории РФ</div>
+        </div>
+      </div>
+
+      <div className="row">
+        <div className="row-ic">
+          <FiThumbsUp {...iconProps} /> 
+        </div>
+        <div>
+          <div className="row-tt">Поделиться своим мнением</div>
+          <div className="row-sub">Помогите нам стать лучше для Вас</div>
+        </div>
+      </div>
+
+      <div className="version">Тестовый стенд ENIGMA HACK</div>
+    </div>
+  );
+}
