@@ -86,7 +86,7 @@ export default function App() {
                 profile={profile}
                 onOpenChat={() => goChat(null, 'support')}
                 onTopUp={() => { setScreen('home'); setTopUp(true); }}
-                onOpenServices={() => { setHighlightServices(true); setScreen('home'); }}
+                onSuggestChat={(text) => goChat(text, 'support')}
               />
               <TabBar active="support" onNavigate={setScreen} />
             </>

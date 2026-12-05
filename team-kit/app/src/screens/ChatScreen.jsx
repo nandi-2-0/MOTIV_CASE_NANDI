@@ -6,7 +6,12 @@ import Hourglass from '../components/Hourglass';
 import ServiceSheet from '../components/ServiceSheet';
 import TopUpSheet from '../components/TopUpSheet';
 
-const SUGGESTED = ['Не работает интернет', 'Почему списались деньги?', 'Сколько у меня осталось ГБ?'];
+// label — что видно на чипе; text — что подставляется в поле (сейчас совпадает)
+const SUGGESTED = [
+  { label: 'Не работает интернет', text: 'Не работает интернет' },
+  { label: 'Почему списались деньги?', text: 'Почему списались деньги?' },
+  { label: 'Сколько у меня осталось ГБ?', text: 'Сколько у меня осталось ГБ?' },
+];
 const now = () => new Date().toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
 let seq = 0;
 const nid = () => `${Date.now()}-${seq++}`;
@@ -32,9 +37,15 @@ const formatText = (t) => String(t || '').split('\n').map((line, i) => <p key={i
 const asHistoryText = (m) => m.text
   || (m.card ? [m.card.title, ...(m.card.rows || []).map((r) => `${r.label}: ${r.value}`)].filter(Boolean).join('\n') : '');
 
+function resizeDraft(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+}
+
 export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChanged }) {
   const [messages, setMessages] = useState([]);
-  const [input, setInput] = useState('');
+  const [draftMessage, setDraftMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [waiting, setWaiting] = useState(false);    // ждём первое событие от агента
   const [persona, setPersona] = useState('assistant');
@@ -43,13 +54,45 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
   const [copiedId, setCopiedId] = useState(null);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const draftRef = useRef(draftMessage);
+  draftRef.current = draftMessage;
   const endRef = useRef(null);
+  const inputRef = useRef(null);
   const seeded = useRef(false);
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, waiting]);
+  useEffect(() => { resizeDraft(inputRef.current); }, [draftMessage]);
 
   const push = (m) => setMessages((prev) => [...prev, { id: nid(), time: now(), ...m }]);
   const patch = (id, fn) => setMessages((prev) => prev.map((m) => (m.id === id ? fn(m) : m)));
+
+  const focusDraftEnd = useCallback((text) => {
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      const len = (text ?? el.value).length;
+      try { el.setSelectionRange(len, len); } catch (_) { /* textarea ok */ }
+      resizeDraft(el);
+    });
+  }, []);
+
+  /** Только клиентская подстановка в поле. Без отправки агенту. */
+  const prefillMessage = useCallback((text) => {
+    const next = String(text || '').trim();
+    if (!next) return;
+    const current = draftRef.current.trim();
+    if (current === next) {
+      focusDraftEnd(next);
+      return;
+    }
+    if (current && current !== next) {
+      const ok = window.confirm('В поле уже есть текст. Заменить его предложенным запросом?');
+      if (!ok) return;
+    }
+    setDraftMessage(next);
+    focusDraftEnd(next);
+  }, [focusDraftEnd]);
 
   const doHandoff = async (ev) => {
     const question = ev.question || messagesRef.current.find((m) => m.role === 'user')?.text || '';
@@ -62,10 +105,11 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
     }
   };
 
-  const send = useCallback(async (raw) => {
-    const text = (raw !== undefined ? raw : input).trim();
+  const sendMessage = useCallback(async (raw) => {
+    const text = (raw !== undefined ? raw : draftRef.current).trim();
     if (!text || busy) return;
-    setInput('');
+    setDraftMessage('');
+    requestAnimationFrame(() => resizeDraft(inputRef.current));
     const history = messagesRef.current
       .filter((m) => !m.steps && !m.system && (m.role === 'user' || m.role === 'assistant'))
       .map((m) => ({ role: m.role, content: asHistoryText(m) }))
@@ -113,18 +157,18 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
       setWaiting(false);
       setBusy(false);
     }
-  }, [input, busy, persona]);
+  }, [busy, persona]);
 
+  // seed с Поддержки / главной — только prefill, без автоотправки
   useEffect(() => {
-    if (seed && !seeded.current) {
-      seeded.current = true;
-      send(seed);
-      onConsumeSeed?.();
-    }
-  }, [seed, send, onConsumeSeed]);
+    if (!seed || seeded.current) return;
+    seeded.current = true;
+    prefillMessage(seed);
+    onConsumeSeed?.();
+  }, [seed, prefillMessage, onConsumeSeed]);
 
   const onButton = (b) => {
-    if (b.kind === 'reply') send(b.text || b.label);
+    if (b.kind === 'reply') sendMessage(b.text || b.label);
     else if (b.kind === 'link' && b.url) window.open(withToken(b.url), '_blank', 'noopener');
     else if (b.kind === 'topup') setTopUp(b);
     else if (b.kind === 'service') setSheet(b);
@@ -143,7 +187,7 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
     setTimeout(() => setCopiedId(null), 1500);
   };
 
-  const clear = () => { setMessages([]); setPersona('assistant'); setInput(''); };
+  const clear = () => { setMessages([]); setPersona('assistant'); setDraftMessage(''); };
 
   return (
     <>
@@ -168,7 +212,11 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
               <div className="chat-empty-sub">Опишите проблему со связью, интернетом или списанием — разберёмся вместе</div>
             </div>
             <div className="chips">
-              {SUGGESTED.map((s) => <button key={s} className="chip" onClick={() => send(s)}>{s}</button>)}
+              {SUGGESTED.map((s) => (
+                <button key={s.label} type="button" className="chip" onClick={() => prefillMessage(s.text)}>
+                  {s.label}
+                </button>
+              ))}
             </div>
           </div>
         )}
@@ -229,9 +277,21 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
       </div>
 
       <div className="inputbar">
-        <input type="text" value={input} onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && send()} placeholder="Задайте свой вопрос" />
-        <button className="send-btn" disabled={!input.trim() || busy} onClick={() => send()} aria-label="Отправить">
+        <textarea
+          ref={inputRef}
+          rows={1}
+          value={draftMessage}
+          onChange={(e) => setDraftMessage(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              sendMessage();
+            }
+          }}
+          placeholder="Задайте свой вопрос"
+          aria-label="Текст сообщения"
+        />
+        <button className="send-btn" disabled={!draftMessage.trim() || busy} onClick={() => sendMessage()} aria-label="Отправить">
           <IconSend />
         </button>
       </div>
