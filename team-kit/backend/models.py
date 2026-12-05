@@ -10,7 +10,7 @@ from typing import Protocol
 
 
 INTENTS = frozenset({
-    "balance", "tariff", "packs", "next_charge", "charges", "diagnose",
+    "balance", "tariff", "packs", "next_charge", "charges", "payments", "diagnose",
     "activate", "deactivate", "refund", "operator", "kb", "clarify", "off_topic",
 })
 ACTION_INTENTS = {"activate", "deactivate"}
@@ -50,6 +50,7 @@ class Route:
     kb_query: str = ""
     date_mentioned: date | None = None
     amount_mentioned: int | None = None
+    classified_intents: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,12 @@ def _has(pattern: str, text: str) -> bool:
 
 
 _REFUND = r"возврат|оспор|деньги назад|верн\w*[^.!?]{0,40}(?:деньг|платеж|снял|списа|сумм|средств|пополн)"
+_REFUND_REFERENCE = r"\b(?:перв(?:ое|ую)|втор(?:ое|ую)|трет(?:ье|ью)|последн(?:ее|юю)|это|ее|его|то,? что)\b"
+_PAYMENT_PROBLEM = (
+    r"\b(?:пополнил|оплатил)\w*[^.!?]{0,65}\bне\s+(?:приш|зачис|поступ|дош)\w*|"
+    r"\b(?:пополнил|оплатил)\w*[^.!?]{0,35}[.!]\s*(?:но\s+)?деньги\s+не\s+(?:приш|зачис|поступ|дош)\w*|"
+    r"\b(?:платеж|пополн)\w*[^.!?]{0,35}\bне\s+(?:приш|зачис|поступ|дош)\w*"
+)
 _OPERATOR = (
     r"\b(?:оператор(?:а|у|ом)?|живой человек)\b|(?:перенос|перенес|перенест)\w*[^.!?]{0,35}номер|"
     r"(?:не\s+(?:приш|зачис|поступ)|пропал)\w*[^.!?]{0,35}(?:платеж|пополн)|"
@@ -84,11 +91,43 @@ _OPERATOR = (
     r"разблок\w*|(?:заблок|блокиров)\w*[^.!?]{0,30}(?:номер|сим|sim)|"
     r"(?:смен|поменя|перейти|измен)\w*[^.!?]{0,25}тариф"
 )
+_PAYMENT_CONTEXT = r"\b(?:платеж\w*|пополн\w*|сбп|перев[ео][лд]\w*|зачислен\w*)\b"
+_PAYMENT_QUERY = (
+    rf"\b(?:проверь\w*|покаж\w*|видно|виден|видна|есть\s+ли)\b[^.!?,;]{{0,28}}{_PAYMENT_CONTEXT}"
+    rf"|{_PAYMENT_CONTEXT}[^.!?,;]{{0,32}}\b(?:видно|виден|видна|есть\s+ли)\b"
+)
+_PAYMENT_ARRIVAL = r"\b(?:пришел|пришла|поступил\w*|зачислил\w*|дошел|дошла)\b"
+_PAYMENT_REFERENCE = r"\b(?:свеж\w*|нов\w*|сегодняшн\w*|вчерашн\w*)\b"
+_RECOVERY_VERB = r"(?:заработал\w*|восстановил\w*|наладил\w*|снова\s+работа\w*)\b"
+_RECOVERED = (
+    r"\b(?:интернет\w*|инет\w*|связь|сеть|доступ\w*)\s+(?:(?!не\b)\w+\s+){0,3}"
+    + _RECOVERY_VERB
+)
+_RECOVERY_CONTINUATION = (
+    r"\b(?:уже|теперь|сегодня|сейчас)\s+(?:(?:уже|все|снова|нормально)\s+)*"
+    rf"(?:{_RECOVERY_VERB}|(?:работа|груз|загруз|открыва|лов)\w*)\b(?!\s*,?\s*(?:не\b|нет\b))"
+)
+_OUTAGE_CONTINUATION = r"\b(?:сегодня|сейчас|теперь)\s+(?:уже\s+)?(?:нет\b|не\s+(?:работ|груз|открыва|лов)\w*)"
+_PAST_SYMPTOM = r"\b(?:вчера|раньше|прежде)\b"
+_OTHER_OWNER = r"\bу\s+(?:коллег\w*|друг(?:а|их|ой|ого)|подруг\w*|сосед\w*|мам\w*|пап\w*|жен\w*|муж\w*)\b"
+_TRAFFIC = r"(?:гиг\w*|гб|трафик\w*|пакет\w*(?:\s+интернет\w*)?)"
+TRAFFIC_EXHAUSTED = (
+    rf"(?:если|только\s+когда|при\s+условии,?\s+что)\s+(?:там\s+)?"
+    rf"(?:(?:ноль|0)\s+{_TRAFFIC}|{_TRAFFIC}\s+(?:(?:за)?кончи\w*|исчерпа\w*|ноль|0))\b"
+    rf"|только\s+при\s+нулевом\s+остатке(?:\s+{_TRAFFIC})?\b"
+)
+_TRAFFIC_OFFER = r"\b(?:предлож|посовет|порекоменд)\w*[^.!?,;]{0,30}\b(?:тр[её]шк\w*|3\s*гб|три\s+гига\w*)\b"
+_DIAGNOSTIC_RETRY = r"\b(?:я\s+)?(?:это\s+)?уже\s+(?:это\s+)?(?:делал\w*|провер\w*|попроб\w*|настро\w*)\b"
+_OWN_OUTAGE_CONTRAST = (
+    r"\b(?:интернет\w*|инет\w*|связь|сеть|мобильн\w*\s+данн\w*)\s+"
+    r"(?:\w+\s+){0,3}(?:работа\w*|есть|ловит)\s*,?\s*(?:а|но)\s+"
+    r"(?:у\s+меня|на\s+моем\s+номер\w*)\s+(?:\w+\s+){0,3}(?:нет\b|не\b)"
+)
 _DIAGNOSE = (
     r"\b(?:нет\s+(?:связи|сети|сигнала|интернет\w*)|не\s+лов\w*|звонки\s+не)\b|"
     r"\bмобила\s+(?:перестала|не)\s+(?:за)?груз\w*|"
     r"\b(?:интернет\w*|инет\w*|сет[ьи]|мобильн\w*\s+данн\w*|передач\w*\s+данн\w*)[^.!?]{0,40}"
-    r"(?:\bне\s+(?:за)?гру[зж]|\bне\s+(?:открыва|работ|лов|доступ|включ|подключ)|недоступ|"
+    r"(?:\bне\s+(?:за)?гру[зж]|\bне\s+(?:открыва|работ|заработ|лов|доступ|включ|подключ)|недоступ|"
     r"пропал|исчез|отвалил|переста|умер|\bлег\b|тормоз|медлен|плох\w*)|"
     r"\b(?:нет\s+доступа|не\s+(?:за)?гру[зж]|не\s+(?:открыва|работ|подключ|лов|доступ)|недоступ|переста|"
     r"пропа[лд]|исчез|тормоз|медлен|плох)\w*[^.!?]{0,40}"
@@ -98,10 +137,14 @@ _DIAGNOSE = (
     r"скорост\w*[^.!?]{0,16}(?:упала|низк)|(?:низк\w*|упала)\s+скорост|еле\s+груз|"
     r"\b(?:нет|пропал\w*|исчез\w*)\s+доступ\w*\s+(?:в\s+сеть|к\s+интернет)"
 )
+_INTERNET_UNITS = r"(?:интернет\w*|инет\w*|гб|гигабайт\w*|гиг(?:ов|а|и)?|трафик\w*)"
+_UNITS = rf"(?:{_INTERNET_UNITS}|минут\w*|смс|sms)"
 _PACKS = (
     r"\bостатк\w*|\bостаток(?!\s+(?:денег|на\s+сч))|\bисчерпан\w*|"
     r"(?:пакет|гигабайт|трафик)\w*[^.!?]{0,16}(?:законч|кончил|остал)|"
-    r"сколько[^.!?]{0,30}(?:гб|гигабайт|минут|смс|sms|трафик)|остал\w*[^.!?]{0,24}(?:гб|гигабайт|трафик)"
+    r"\bсколько[^.!?]{0,30}\b(?:гб|гигабайт\w*|минут\w*|смс|sms|трафик\w*)\b"
+    rf"|\bсколько\s+(?:(?:у меня|сейчас|еще|осталось)\s+)*{_INTERNET_UNITS}\b"
+    rf"|\bостал\w*[^.!?]{{0,24}}\b{_UNITS}\b"
 )
 _FEE_DATE = (
     r"(?:когда|дат\w*|через сколько дней)[^.!?]{0,36}(?:спиш|абонплат|списан|сним\w*\s+плат|"
@@ -109,8 +152,19 @@ _FEE_DATE = (
     r"следующ\w*\s+(?:списани|абонплат)|"
     r"(?:когда|на какой день)[^.!?]{0,25}(?:тариф|пакет)\w*[^.!?]{0,15}обнов"
 )
-_CHARGES = r"списа(?:л|ни)|(?:сняли|снима\w*)\s+(?:\d|деньг)|(?:сколько|за\s+что|почему|вчера)\b[^.!?]{0,36}\bсняли\b|детализац"
-_BALANCE = r"\bбал{1,2}анс\w*|сколько\s+денег|остаток\s+(?:денег|на\s+сч)|денег\s+на\s+сч"
+_CHARGE_SHORTHAND = (
+    r"\b(?:почему|за\s+что)\b[^.!?]{0,32}\b(?:дважды|два\s+раза)\s+по\s+(\d{1,8})(?:[,.](\d{1,2}))?\b"
+)
+_CHARGES = r"списа(?:л|ни)|(?:сняли|снима\w*)\s+(?:\d|деньг)|(?:сколько|за\s+что|почему|вчера)\b[^.!?]{0,36}\bсняли\b|детализац|" + _CHARGE_SHORTHAND
+_BALANCE = r"\bбал{1,2}анс\w*|сколько\s+(?:денег|бабок)|остаток\s+(?:денег|на\s+сч)|денег\s+на\s+сч"
+_BALANCE_REQUEST = (
+    r"\b(?:покаж\w*|проверь\w*|скажи\w*|какой|каков|сколько|есть\s+ли)\b[^.!?,;]{0,35}"
+    r"\b(?:бал{1,2}анс\w*|денег|деньги|бабок|на\s+сч[её]т\w*)\b"
+)
+_BALANCE_BACKGROUND = (
+    r"(?:деньг\w*|бабк\w*|средств\w*)\s+(?:на\s+\w+\s+)?(?:вроде\s+)?(?:есть|на месте)"
+    r"|баланс\w*\s+(?:вроде\s+)?положительн\w*|на\s+балансе\s+(?:деньг\w*|средств\w*)\s+есть"
+)
 _KB = r"роуминг|за\s+границ|режим\w*\s+модем|модем|\bapn\b|точк\w*\s+доступ|бел\w*\s+списк"
 _MOTIV = r"\bмотив\w*\b|\bсим-карт\w*|тариф|абонент|абонплат|платеж|связь|интернет|\bуслуг\w*"
 _OFF_TOPIC = (
@@ -124,11 +178,17 @@ _CHANGE_SERVICE = (
     r"услуг|подписк|пакет|\d+\s*(?:гб|gb)|\bгиг\w*|мобильн\w*\s+интернет|"
     r"доступн\w*\s+интернет|роуминг|перезагру"
 )
-_NEGATION = r"(?:не(?:\s+(?:нужно|надо|хочу|удается|получается))?|нельзя|невозможно)\s*$"
+_NEGATION = r"(?:не(?:\s+(?:нужно|надо|хочу|удается|получается))?|нельзя|невозможно)(?:\s+(?:пока|ничего))?\s*$"
 _SERVICE_HOLD = r"\b(?:подписк\w*|услуг\w*|пакет\w*)\s+(?:пока\s+)?не\s+(?:трогай\w*|меняй\w*)"
+_SERVICE_DECLINE_CLAUSE = (
+    r"(?:только\s+)?(?:(?:ничего|пакет\w*|услуг\w*|подписк\w*)\s+)?"
+    r"(?:пока\s+)?не\s+(?:подключ|отключ|активир|меняй|трогай)\w*"
+    r"(?:\s+(?:пакет\w*|услуг\w*|подписк\w*))?"
+)
 _SEGMENTS = re.compile(
-    r"[;!?\n]+|(?<!\d)\.|\.(?!\d)|,\s*(?=(?:и\s+)?(?:а\s+)?(?:какой|какая|какие|почему|как|сколько|когда|"
+    r"[;!?\n]+|(?<!\d)\.|\.(?!\d)|,\s*(?=(?:и\s+)?(?:а\s+)?(?:какой|какая|какие|за\s+что|почему|как|сколько|когда|"
     r"проверь|покаж|подключ|отключ|активир|деактивир))|"
+    r"(?<=списание)\s+и\s+(?=за\s+что)|"
     r"\s+(?:и|а\s+еще|еще)\s+(?=(?:какой|какая|какие|почему|как|сколько|когда|"
     r"проверь|покаж|подключ|отключ|активир|деактивир))",
     re.I,
@@ -136,22 +196,24 @@ _SEGMENTS = re.compile(
 
 _DIRECT_PREFIX = re.compile(
     r"^(?:(?:привет|здравствуйте|добрый (?:день|вечер)|доброе утро)[,!]?\s+)?"
+    r"(?:(?:и\s+)?заодно\s+)?"
     r"(?:(?:подскажи(?:те)?|скажи(?:те)?|покажи(?:те)?|проверь(?:те)?)[,.]?\s+)?"
+    r"(?:только\s+)?"
     r"(?:пожалуйста[,]?\s+)?"
 )
 _BALANCE_WORD = r"бал{1,2}анс"
-_UNITS = r"(?:гб|гигабайт\w*|минут\w*|смс|sms|трафик\w*)"
 _DIRECT_PATTERNS = {
     "balance": (
         rf"(?:(?:какой|каков) )?(?:(?:у меня|мой|текущий|сейчас) )*{_BALANCE_WORD}"
         r"(?: (?:у меня|сейчас|на (?:счет[уе]|телефоне|номере)))?"
-        rf"|сколько (?:(?:у меня|сейчас) )*(?:денег(?: (?:у меня|осталось))?(?: на (?:{_BALANCE_WORD}е|счет[уе]|телефоне))?"
+        rf"|сколько (?:(?:у меня|сейчас) )*(?:(?:денег|бабок)(?: (?:у меня|осталось))?(?: на (?:{_BALANCE_WORD}е|счет[уе]|телефоне))?"
         rf"|на (?:{_BALANCE_WORD}е|счет[уе]|телефоне))"
         r"|остаток (?:денег|на счете)"
     ),
     "tariff": r"(?:(?:какой|как называется) )?(?:(?:мой|у меня|текущий) )*тариф(?: у меня)?",
     "packs": (
-        rf"сколько (?:у меня )?(?:осталось )?{_UNITS}(?: и {_UNITS})?(?: у меня)?(?: осталось)?"
+        rf"сколько (?:(?:у меня|сейчас|еще|осталось) )*{_UNITS}(?: и {_UNITS})?(?: у меня)?(?: осталось)?"
+        rf"|остал(?:ось|ись) ли (?:у меня )?{_UNITS}"
         rf"|остат(?:ок|ки)(?: {_UNITS}| пакетов?| по пакету)?"
     ),
     "next_charge": (
@@ -175,41 +237,51 @@ def direct_profile_route(message: str) -> Route | None:
         return None
 
     def match(query):
+        query = _DIRECT_PREFIX.sub("", query.strip(" ,.!?"), count=1)
         return next((intent for intent, pattern in _DIRECT_PATTERNS.items()
-                     if re.fullmatch(pattern, query.strip(" ,.!?"))), None)
+                     if re.fullmatch(pattern, query)), None)
 
     single = match(text)
     if single:
         return Route((single,), False, "", "rules", (), 0)
-    parts = re.split(r"\s+и\s+|[;?!,]+\s*|\.\s+", text)
+    parts = [part for part in re.split(r"\s+и\s+|[;?!,]+\s*|\.\s+", text)
+             if not re.fullmatch(_SERVICE_DECLINE_CLAUSE, part)]
+    if not parts:
+        return None
     intents = tuple(match(part) for part in parts)
     if all(intents):
         return Route(tuple(dict.fromkeys(intents)), False, "", "rules", (), 0)
     return None
 
 
-def direct_roaming_followup(message: str, previous_topic: str) -> Route | None:
-    if previous_topic == "роуминг" and re.fullmatch(
+def roaming_followup_question(message: str) -> bool:
+    return bool(re.fullmatch(
         r"а в [а-я-]+(?: [а-я-]+){0,2}\s*[?!.]*"
         r"(?:\s*и сколько (?:с меня )?(?:возьмут там|там возьмут|возьмут|стоит)"
         r" (?:за )?(?:гиг\w*|гб|интернет|трафик)\s*[?!.]*)?",
         " ".join(_normalize(message).split()),
-    ):
-        return Route(("kb",), False, "", "rules", (), 0, kb_query="роуминг")
+    ))
+
+
+def direct_roaming_followup(message: str, previous_topic: str) -> Route | None:
+    if roaming_followup_question(message):
+        if previous_topic == "роуминг":
+            return Route(("kb",), False, "", "rules", (), 0, kb_query="роуминг")
+        return Route(("clarify",), False, "", "rules", (), 0)
     return None
 
 
 def _service_actions(segment: str, *, require_target: bool = True) -> list[str]:
     actions = []
     for intent, pattern in (("activate", _ACTIVATE), ("deactivate", _DEACTIVATE)):
-        match = re.search(pattern, segment)
-        if not match:
-            continue
-        prefix = segment[:match.start()]
-        if _has(_NEGATION, prefix):
-            continue
-        if not require_target or _has(_CHANGE_SERVICE, segment) or re.fullmatch(pattern, segment):
-            actions.append(intent)
+        for match in re.finditer(pattern, segment):
+            if _has(_NEGATION, segment[:match.start()]) or match.group().endswith(
+                ("чение", "чения", "ция", "ции")
+            ):
+                continue
+            if not require_target or _has(_CHANGE_SERVICE, segment) or re.fullmatch(pattern, segment):
+                actions.append(intent)
+                break
     return actions
 
 
@@ -223,6 +295,88 @@ def service_changes_declined(text: str) -> bool:
 
 def _service_clauses(message: str) -> list:
     return [segment for part in _SEGMENTS.split(message) if (segment := part.strip())]
+
+
+def _diagnostic_status(text: str) -> bool | None:
+    current = None
+    own_context = False
+    for clause in re.split(r"[,;.!?]\s*|\s+(?:а|но)\s+(?=(?:у|сейчас|сегодня|теперь)\b)", text):
+        outage = re.search(_DIAGNOSE, clause)
+        recovery = re.search(_RECOVERED, clause)
+        if _has(_OTHER_OWNER, clause) and not _has(r"\bу меня\b", clause):
+            if outage and current is None:
+                current = False
+            continue
+        if _has(r"^(?:(?:а|но)\s+)?(?:у меня|на моем номер\w*)\b", clause) and _has(_OWN_OUTAGE_CONTRAST, text):
+            current = True
+        if recovery and (not outage or recovery.start() > outage.start()):
+            current = False
+        elif own_context and _has(_OUTAGE_CONTINUATION, clause):
+            current = True
+        elif _has(_RECOVERY_CONTINUATION, clause) and (own_context or not outage):
+            current = False
+        elif outage:
+            current = not _has(_PAST_SYMPTOM, clause)
+        own_context |= bool(outage) or (
+            _has(_PAST_SYMPTOM, clause) and _has(r"\b(?:работа|пропа[лд])\w*", clause)
+        )
+    return current
+
+
+def diagnosis_requested(text: str) -> bool:
+    return _diagnostic_status(text) is True
+
+
+def traffic_balance_requested(text: str) -> bool:
+    text = _normalize(text)
+    return _has(rf"\b{_INTERNET_UNITS}\b", text) and not _has(r"\b(?:минут\w*|смс|sms)\b", text)
+
+
+def diagnostic_retry(text: str) -> bool:
+    return _has(_DIAGNOSTIC_RETRY, _normalize(text)) or _has(
+        r"^(?:все\s+)?(?:не\s+помог|по-прежнему\s+не)", _normalize(text)
+    )
+
+
+def requested_traffic_offer(text: str) -> bool:
+    text = _normalize(text)
+    return _has(TRAFFIC_EXHAUSTED, text) and _has(_TRAFFIC_OFFER, text)
+
+
+def direct_traffic_offer(text: str) -> bool:
+    return bool(re.fullmatch(
+        rf"(?:{TRAFFIC_EXHAUSTED})\s*[,—–-]?\s*{_TRAFFIC_OFFER}"
+        r"(?:\s*[,;]?\s*(?:но\s+)?(?:только\s+)?(?:(?:ничего\s+)?не\s+(?:подключ|активир)\w*))?[.!?]*",
+        _normalize(text),
+    ))
+
+
+def refund_reference(text: str) -> bool:
+    return _has(_REFUND_REFERENCE, _normalize(text))
+
+
+def direct_refund_reference(text: str) -> bool:
+    reference = r"(?:перв(?:ое|ую)|втор(?:ое|ую)|трет(?:ье|ью)|последн(?:ее|юю)|это|ее|его)"
+    target = rf"{reference}(?:\s+(?:списани\w*|операци\w*))?"
+    return bool(re.fullmatch(rf"(?:верн(?:и|ите)\s+{target}|{target}\s+верн(?:и|ите))[.!?]*", _normalize(text)))
+
+
+def payment_problem(text: str) -> bool:
+    return _has(_PAYMENT_PROBLEM, _normalize(text))
+
+
+def payment_lookup(text: str) -> bool:
+    text = _normalize(text)
+    if payment_problem(text) or not _has(_PAYMENT_CONTEXT, text):
+        return False
+    return _has(_PAYMENT_QUERY, text) or any(
+        _has(_PAYMENT_ARRIVAL, clause) and (_has(_PAYMENT_REFERENCE, clause) or _has(_PAYMENT_CONTEXT, clause))
+        for clause in _service_clauses(text)
+    )
+
+
+def _yesterday(text: str) -> bool:
+    return _has(r"\bвчера\b", re.sub(r"\bне\s+вчера\b", "", text))
 
 
 def _explicit_service_queries(message: str):
@@ -240,25 +394,26 @@ def handoff_grounded(text: str, previous: tuple[str, ...], intent: str) -> bool:
     ):
         return False
     return any(intent in _known_intents(_normalize(segment), previous) for segment in _service_clauses(text)) or (
-        intent == "operator" and _follow_up(normalized, previous)[0] == "operator"
+        intent == "operator" and (payment_problem(normalized) or _follow_up(normalized, previous)[0] == "operator")
     )
 
 
 def _known_intents(segment: str, previous: tuple[str, ...]) -> list[str]:
     labels = []
-    refund = _has(_REFUND, segment) or (
-        "charges" in previous and _has(r"\bверн(?:и|ите|уть)\b", segment)
+    refund = not _has(r"\bвозврат\w*\s+не\s+нуж\w*|\bне\s+верн\w*", segment) and (
+        _has(_REFUND, segment) or (_has(r"\bверн(?:и|ите|уть)\b", segment)
+                                  and ("charges" in previous or refund_reference(segment)))
     )
     fee_date = _has(_FEE_DATE, segment)
     action_labels = _service_actions(segment)
-    operator = _has(_OPERATOR, segment)
+    operator = _has(_OPERATOR, segment) or payment_problem(segment)
     if refund:
         labels.append("refund")
     elif fee_date:
         labels.append("next_charge")
     elif _has(_CHARGES, segment):
         labels.append("charges")
-    if _has(_DIAGNOSE, segment):
+    if diagnosis_requested(segment):
         labels.append("diagnose")
     if _has(_PACKS, segment) and not action_labels:
         labels.append("packs")
@@ -281,11 +436,13 @@ def _follow_up(text: str, previous: tuple[str, ...]) -> tuple[str, str]:
         if {"tariff", "next_charge"} & set(previous) and "charges" not in previous:
             return "next_charge", ""
         return "clarify", ""
-    if "charges" in previous and _has(r"\b(?:вчера|сегодня)\b", text):
+    if "charges" in previous and re.fullmatch(
+        r"(?:ок(?:ей)?[,.]?\s+)?(?:а\s+)?(?:за\s+)?(?:вчера|сегодня)(?:\s+что там)?[?!.]*", text
+    ):
         return "charges", ""
     if "kb" in previous and _has(r"^(?:а\s+)?в\s+[а-я][а-я\s-]*[?.!]*$", text):
         return "kb", "роуминг"
-    if "diagnose" in previous and _has(r"^(?:все\s+)?(?:не\s+помог|по-прежнему\s+не)", text):
+    if "diagnose" in previous and diagnostic_retry(text):
         return "operator", ""
     return "clarify", ""
 
@@ -307,6 +464,8 @@ def _charge_parameters(message: str, previous: tuple[str, ...]) -> tuple[date | 
             r"(?<![\d.,])(\d{1,8})(?:[,.](\d{1,2}))?\s*(?:₽|руб\w*\b)", text,
         ):
             amounts.add(int(whole) * 100 + int(fraction.ljust(2, "0")))
+        if match := re.search(_CHARGE_SHORTHAND, text):
+            amounts.add(int(match[1]) * 100 + int((match[2] or "").ljust(2, "0")))
         for whole, fraction in re.findall(
             r"(?:сняли|списали)\s+(\d{1,8})[,.](\d{1,2})(?!\d)", text,
         ):
@@ -324,13 +483,17 @@ def _classify(message: str, previous: tuple[str, ...], *, broad: bool) -> dict:
     kb_query = ""
     for segment in filter(None, (part.strip() for part in _SEGMENTS.split(message))):
         normalized = _normalize(segment)
-        labels = _known_intents(normalized, previous)
+        labels = [intent for intent in _known_intents(normalized, previous) if intent != "diagnose"]
         intents.extend(labels)
         services.extend([intent, segment] for intent in labels if intent in ACTION_INTENTS)
         if "kb" in labels:
             kb_query = "роуминг" if _has(r"роуминг|за\s+границ", normalized) else (
                 "белые списки" if "списк" in normalized else "настройки APN режим модема"
             )
+    if diagnosis_requested(text):
+        intents.insert(0, "diagnose")
+    if payment_lookup(text) and "refund" not in intents:
+        intents.append("payments")
     if not intents:
         intent, kb_query = _follow_up(text, previous)
         if intent == "clarify" and broad and _has(_MOTIV, text):
@@ -351,8 +514,20 @@ class OfflineLight:
 
     async def classify(self, message: str, previous: tuple[str, ...]) -> object:
         route = _classify(message, previous, broad=False)
-        if self.review_unknown and route["intents"] == ["clarify"]:
-            route["needs_review"] = True
+        if self.review_unknown:
+            clauses = [part for clause in _service_clauses(message)
+                       for part in re.split(r",\s+(?!(?:а|но)\b)|\s+и\s+", _normalize(clause))]
+            explicit = all(
+                direct_profile_route(clause) or diagnosis_requested(clause)
+                or _has(_RECOVERED, clause)
+                or ("diagnose" in route["intents"] and re.fullmatch(_BALANCE_BACKGROUND, clause))
+                for clause in clauses
+            )
+            # A broad lexical match is a fallback. Only fully covered read requests
+            # can short-circuit the provider.
+            route["needs_review"] = not (explicit and set(route["intents"]) <= {
+                "diagnose", "balance", "tariff", "packs", "next_charge",
+            })
         return route
 
 
@@ -439,7 +614,7 @@ class ModelRouter:
         input_tokens = _estimated_tokens(json.dumps(args, ensure_ascii=False))
         try:
             payload = await asyncio.wait_for(getattr(provider, task)(*args), self.timeout)
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             error = "timeout"
         except Exception:
             error = "provider_error"
@@ -498,20 +673,47 @@ class ModelRouter:
             intents.remove("packs")
         if services and "clarify" in intents:
             intents.remove("clarify")
-        if "diagnose" not in intents and any(
-            _has(_DIAGNOSE, _normalize(clause)) for clause in _service_clauses(message)
-        ):
-            intents = [intent for intent in intents if intent != "clarify"]
-            intents.insert(0, "diagnose")
+        clauses = [_normalize(clause) for clause in _service_clauses(message)]
+        normalized = _normalize(message)
+        diagnostic_status = _diagnostic_status(normalized)
+        if "diagnose" in intents and diagnostic_status is False:
+            intents.remove("diagnose")
+        if "diagnose" in intents or diagnostic_status is True:
+            balance_requested = any(
+                _has(_BALANCE_REQUEST, clause) or re.fullmatch(_DIRECT_PATTERNS["balance"], clause)
+                for clause in clauses
+            )
+            incidental = {"clarify"} if balance_requested else {"clarify", "balance"}
+            intents = ["diagnose", *(intent for intent in intents if intent not in incidental | {"diagnose"})]
+            if balance_requested and "balance" not in intents:
+                intents.append("balance")
         if "refund" not in intents and handoff_grounded(message, previous, "refund"):
             intents = [intent for intent in intents if intent not in {"clarify", "operator"}]
             intents.append("refund")
+        if _has(_CHARGE_SHORTHAND, normalized) and "charges" not in intents:
+            intents = [intent for intent in intents if intent not in {"clarify", "off_topic"}]
+            intents.append("charges")
+        if payment_problem(normalized) and "refund" not in intents:
+            incidental = {"clarify"}
+            if not any(_has(_BALANCE_REQUEST, clause) for clause in clauses):
+                incidental.add("balance")
+            intents = [intent for intent in intents if intent not in incidental | {"operator", "payments"}]
+            intents.append("operator")
+        elif payment_lookup(normalized) and "refund" not in intents:
+            incidental = {"clarify", "off_topic", "payments"}
+            if not any(_has(_BALANCE_REQUEST, clause) for clause in clauses):
+                incidental.add("balance")
+            if not _has(_OPERATOR, normalized):
+                incidental.add("operator")
+            intents = [intent for intent in intents if intent not in incidental]
+            intents.append("payments")
         operation_date, amount = (None, None)
         if {"charges", "refund"} & set(intents):
             operation_date, amount = _charge_parameters(message, previous)
         return Route(
-            tuple(intents), payload["yesterday"], services[0][1] if services else "",
+            tuple(intents or ["clarify"]), _yesterday(normalized), services[0][1] if services else "",
             source, tuple(calls), retries, tuple(services), payload["kb_query"], operation_date, amount,
+            tuple(payload["intents"]),
         )
 
     async def synthesize(self, message: str, facts: tuple[str, ...]) -> Synthesis:

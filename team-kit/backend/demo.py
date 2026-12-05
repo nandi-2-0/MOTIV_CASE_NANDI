@@ -13,7 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from .billing import Service, kopecks, parse_profile, rub
+from .billing import Operation, Service, kopecks, parse_profile, rub
 from .fixtures import DEMO_PASSWORD, fixture_profiles
 
 
@@ -35,6 +35,9 @@ class Session:
     previous: tuple[str, ...] = ()
     previous_kb: str = ""
     last_charge_scope: tuple[date | None, int | None] = (None, None)
+    last_payment_scope: tuple[date | None, int | None] = (None, None)
+    shown_operations: tuple[Operation, ...] = ()
+    diagnostic_step: str = ""
     revision: int = 0
     proposals: dict[str, "Proposal"] = field(default_factory=dict)
     queries: dict = field(default_factory=dict)
@@ -145,6 +148,9 @@ class DemoStand(Sessions):
                 session.previous = ()
                 session.previous_kb = ""
                 session.last_charge_scope = (None, None)
+                session.last_payment_scope = (None, None)
+                session.shown_operations = ()
+                session.diagnostic_step = ""
                 session.revision += 1
 
 

@@ -170,7 +170,7 @@ docker compose -p motiv-official -f docker-compose.yml -f compose.official.yml u
 
 Откройте [localhost:3003](http://localhost:3003) и введите номер тестового абонента и его пароль. Бэкенд выдаёт локальную сессию после проверки профиля на стенде. С неё доступны профиль, чат и база знаний. Изменение услуг, оплата, SMS, сброс профиля и передача оператору выключены.
 
-Для нераспознанных реплик локально по умолчанию используется GigaChat, а на публичном стенде DeepSeek. Провайдера можно выбрать через `MOTIV_OFFICIAL_MODEL` со значениями `gigachat`, `deepseek` или `off`. Compose монтирует `.secrets/gigachat_api_key`, `.secrets/gigachat_ca.pem` и `.secrets/deepseek_api_key` только на бэкенде. В продакшене файлы доставляет GitHub Actions через SSH с проверкой отпечатка сервера.
+Локальный официальный Compose использует `MOTIV_OFFICIAL_MODEL=deepseek` и монтирует `.secrets/deepseek_api_key` только на бэкенде. Однозначные запросы обрабатываются локально. При сбое DeepSeek используется локальная классификация. Параметр `MOTIV_OFFICIAL_MODEL=off` отключает внешние вызовы.
 
 Если прямое подключение к GigaChat с сервера недоступно, задайте GitHub Actions Secret `GIGACHAT_HTTPS_PROXY` с адресом доверенного HTTPS CONNECT-прокси. Прокси должен разрешать исходящие соединения к `ngw.devices.sberbank.ru:9443` и `api.giga.chat:443`. Приложение использует его только для GigaChat и сохраняет проверку сертификатов обоих API-адресов. После успешной проверки OAuth в журнале деплоя можно переключить провайдера на GigaChat и проверить ответ в чате.
 

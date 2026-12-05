@@ -22,6 +22,19 @@ class TimedOutProvider(OfflineStrong):
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_diagnosis_keeps_only_explicit_balance_requests(self):
+        cases = {
+            "Блять какого хуя у всех интернет работает а у меня нет, бабки на балансе вроде есть": ("diagnose",),
+            "У коллег инет вроде работает, а у меня вообще не грузит. Баланс пополнил утром": ("diagnose",),
+            "У всех связь есть, но у меня всё ещё нет. Проверь баланс": ("diagnose", "balance"),
+            "Не работает интернет, сколько у меня денег на счёте?": ("diagnose", "balance"),
+            "Сколько денег на балансе?": ("balance",),
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                result = await ModelRouter().route(text)
+                self.assertEqual(result.intents, expected)
+
     async def test_preserves_multiple_requests_and_service_fragments(self):
         result = await ModelRouter().route(
             "Какой у меня тариф и сколько осталось гигабайт, "
