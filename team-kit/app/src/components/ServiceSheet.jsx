@@ -57,7 +57,8 @@ export default function ServiceSheet({ button, onDone, onClose }) {
     setStep('confirming');
     try {
       const r = await confirmService(query.query_id, code.trim());
-      onDone(r);
+      if (token.current !== getToken()) return;
+      onDone(r, action);
     } catch (e) {
       setError(e.message);
       if (e.code === 10213) {

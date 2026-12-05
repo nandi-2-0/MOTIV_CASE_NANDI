@@ -22,6 +22,57 @@ def mocked_response(payload):
 
 
 class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
+    async def test_grounded_read_parameters_filter_debits_and_preserve_both_units(self):
+        def provider(request):
+            user = json.loads(json.loads(request.content)["messages"][1]["content"])
+            if "мелодию" in user["message"]:
+                return mocked_response({
+                    **classification("charges", "packs"), "yesterday": True,
+                    "parameters": {
+                        "charges": {"period": "вчера", "target": "мелодию", "amount": "49,90 ₽"},
+                        "packs": {"data": "гигабайты", "minutes": "звонки", "irrelevant": "СМС"},
+                    },
+                })
+            return mocked_response({
+                **classification("charges"), "parameters": {"charges": {"target": "вымышленная услуга"}},
+            })
+
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(provider))
+        app = create_app(demo=True, trial=trial)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
+            headers = await login(client, "9000000011")
+            text = ("Найди вчера списание на 49,90 ₽ за мелодию и покажи остаток на звонки и гигабайты. "
+                    "Пока ничего не отменяй.")
+            events = decode_events(await client.post("/chat", headers=headers, json={"message": text}))
+            reply = next(event for event in events if "Всего списано" in event.get("text", ""))
+            self.assertIn("Музыка без границ", reply["text"])
+            self.assertNotIn("Звонок", reply["text"])
+            self.assertFalse(any(event.get("buttons") for event in events))
+            card = next(event for event in events if event["type"] == "card")
+            self.assertEqual({row["value"] for row in card["rows"]}, {"5.25 ГБ", "184 Мин"})
+
+            events = decode_events(await client.post("/chat", headers=headers, json={"message": "Посмотри мои расходы"}))
+            self.assertIn("По какой услуге или категории", events[1]["text"])
+
+    async def test_human_handoff_does_not_repeat_confirmation_from_an_ungrounded_refund(self):
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
+            lambda request: mocked_response(classification("refund", "operator"))
+        ))
+        app = create_app(demo=True, trial=trial)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
+            headers = await login(client, "9000000008")
+            await client.post("/chat", headers=headers, json={"message": "Какой у меня баланс?"})
+            question = "Мне нужен человек, чтобы разобраться с неожиданной тратой."
+            events = decode_events(await client.post("/chat", headers=headers, json={"message": question}))
+            self.assertEqual([event["type"] for event in events], ["status", "handoff"])
+            self.assertEqual(events[1]["question"], question)
+            self.assertEqual(events[1]["intent"], "operator")
+            ticket = await client.post("/handoff", headers=headers, json=events[1])
+            ticket.raise_for_status()
+            stored = app.state.demo.tickets[ticket.json()["ticket_id"]]
+            self.assertEqual(stored["question"], question)
+            self.assertTrue(any("587,41 ₽" in fact for fact in stored["checked"]))
+
     async def test_profile_bypass_and_slang_with_real_protocol_mock(self):
         requests = []
 

@@ -320,3 +320,19 @@ def diagnose(profile: Profile) -> Diagnosis:
     if RESTRICTED_DATA in active:
         return Diagnosis(7)
     return Diagnosis(8)
+
+
+def connection_signals(profile: Profile) -> tuple[tuple[int, ...], bool]:
+    """Evaluate independent profile signals without changing diagnostic priority."""
+    active = profile.active_service_ids
+    data = profile.packs.get("ГБ")
+    signals = {
+        1: profile.region_restricted,
+        2: bool(active & COOLDOWN) if active is not None else None,
+        3: profile.charge_status == 3 if profile.charge_status is not None else None,
+        4: data == 0 if data is not None else None,
+        5: profile.balance < 0 if profile.balance is not None else None,
+        6: MOBILE_DATA not in active if active is not None else None,
+        7: RESTRICTED_DATA in active if active is not None else None,
+    }
+    return tuple(reason for reason, active in signals.items() if active), None in signals.values()

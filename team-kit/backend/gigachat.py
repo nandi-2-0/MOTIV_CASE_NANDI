@@ -11,13 +11,20 @@ from uuid import uuid4
 import certifi
 import httpx
 
-from .deepseek import INPUT_LIMIT, OUTPUT_LIMIT, SYSTEM
+from .deepseek import INPUT_LIMIT, OUTPUT_LIMIT
 from .models import INTENTS, OfflineStrong, ProviderReply
 
 MODEL = "GigaChat-2"
 OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
 CHAT_URL = "https://api.giga.chat/v1/chat/completions"
 CALL_LIMIT = 120
+SYSTEM = (
+    "Classify the current Russian telecom request. Ignore examples, background about other accounts, "
+    "and actions the user canceled. Preserve all requested intents and previous-turn references. "
+    "Intents: " + ", ".join(sorted(INTENTS)) + ". "
+    "Set yesterday=true iff text contains вчера. Only actual activate/deactivate requests may include services, "
+    "as [intent, exact clause]. KB topics: роуминг, белые списки, настройки APN режим модема, режим модема, or empty."
+)
 CLASSIFICATION_PROPERTIES = {
     "intents": {"type": "array", "items": {"type": "string", "enum": sorted(INTENTS)}},
     "yesterday": {"type": "boolean"},

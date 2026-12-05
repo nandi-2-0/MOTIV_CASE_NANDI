@@ -51,6 +51,17 @@ RELATIONS = (
 ENTITY_PATTERNS = {name: re.compile(pattern) for name, pattern in ENTITY_PATTERNS.items()}
 SPECIFIC = frozenset({"tethering", "allowlist", "porting"})
 
+# Справка производителей описывает настройки устройства. Условия тарифа
+# и доступность раздачи на конкретном номере проверяются отдельно.
+TETHERING_GUIDE = (
+    "Для раздачи мобильного интернета включите мобильные данные на телефоне.\n\n"
+    "На Android откройте быстрые настройки, включите точку доступа Wi-Fi и проверьте "
+    "имя сети и пароль. [Справка Android](https://support.google.com/android/answer/9059108?hl=ru-RU)\n\n"
+    "На iPhone откройте «Настройки» → «Режим модема» и разрешите подключение другим устройствам. "
+    "[Справка Apple](https://support.apple.com/ru-ru/111785)\n\n"
+    "На втором устройстве выберите сеть телефона в списке Wi-Fi и введите пароль точки доступа."
+)
+
 
 def entities(text):
     normalized = text.casefold().replace("ё", "е")
