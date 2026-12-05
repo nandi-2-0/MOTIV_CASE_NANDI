@@ -157,7 +157,7 @@ export const resetSubscriber = () => call('/reset', { method: 'POST' });
 export const createPaymentLink = (amount) => call('/payment/link', { method: 'POST', body: { amount } });
 
 /** Запросы к API агента (история обращений), не к STAND_URL. */
-async function agentCall(path) {
+async function agentCall(path, { method = 'GET' } = {}) {
   if (!session) throw new StandError(401, { message: 'Нужно войти' });
   const base = AGENT_BASE;
   if (!base) {
@@ -165,6 +165,7 @@ async function agentCall(path) {
   }
   const previous = session;
   const r = await fetch(`${base}${path}`, {
+    method,
     headers: { Authorization: `Bearer ${previous.access_token}`, Accept: 'application/json' },
   });
   const data = await r.json().catch(() => ({}));
@@ -177,6 +178,50 @@ async function agentCall(path) {
 export const listAppeals = () => agentCall('/appeals');
 /** GET /appeals/:id на агенте. */
 export const getAppeal = (id) => agentCall(`/appeals/${encodeURIComponent(id)}`);
+/** POST /appeals/close — закрыть текущий чат как отдельное обращение. */
+export const closeAppeal = () => agentCall('/appeals/close', { method: 'POST' });
+
+/**
+ * POST /appeals/:id/resume — продолжить обращение (SSE как /chat).
+ * История берётся из Postgres на агенте; клиентский marker в БД не пишется.
+ */
+export async function* resumeAppealChat(appealId, token) {
+  if (!AGENT_BASE) {
+    throw new StandError(503, { message: 'Не задан REACT_APP_AGENT_URL — обращения доступны через агента' });
+  }
+  const r = await fetch(`${AGENT_BASE}/appeals/${encodeURIComponent(appealId)}/resume`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'text/event-stream, application/json',
+    },
+  });
+  if (!r.ok) {
+    const data = await r.json().catch(() => ({}));
+    throw new StandError(r.status, data.detail ? { message: String(data.detail) } : data);
+  }
+  const ctype = r.headers.get('content-type') || '';
+  if (!ctype.includes('text/event-stream') || !r.body) {
+    const data = await r.json();
+    for (const ev of data.events || []) yield ev;
+    return;
+  }
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const parts = buf.split('\n\n');
+    buf = parts.pop();
+    for (const chunk of parts) {
+      const data = chunk.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
+      if (!data || data === '[DONE]') continue;
+      try { yield JSON.parse(data); } catch (e) { /* пропускаем битую строку */ }
+    }
+  }
+}
 
 // Ссылки на оплату открываются с токеном абонента во фрагменте (как «телефон абонента»): приложение добавляет его само,
 // поэтому агенту токен в ссылку вставлять не нужно.

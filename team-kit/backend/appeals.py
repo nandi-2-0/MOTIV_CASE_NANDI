@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -27,7 +28,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from .orm import AppealRow
 
 
-OPEN_WINDOW_SEC = 30 * 60
+# Открытое обращение «зависает», если клиент ушёл без закрытия — тогда следующее сообщение
+# всё равно начнёт новое обращение (страховка от бесконечного open).
+STALE_OPEN_SEC = 24 * 60 * 60
 MAX_APPEALS_PER_SUBSCRIBER = 50
 MAX_MESSAGES_PER_APPEAL = 80
 MAX_TITLE_LEN = 120
@@ -234,15 +237,24 @@ class AppealStore:
 
         with self._lock:
             with self.session() as db:
+                # Одно открытое обращение = один чат. После выхода/очистки его закрывают.
                 row = db.scalars(
                     select(AppealRow)
-                    .where(AppealRow.msisdn == msisdn, AppealRow.status != "handed_off")
+                    .where(AppealRow.msisdn == msisdn, AppealRow.status == "open")
                     .order_by(AppealRow.updated_at.desc())
                     .limit(1)
                 ).first()
                 appeal = None
-                if row is not None and (now - float(row.touched_at or 0)) <= OPEN_WINDOW_SEC:
+                if row is not None and (now - float(row.touched_at or 0)) <= STALE_OPEN_SEC:
                     appeal = _row_to_appeal(row)
+                elif row is not None:
+                    # Протухший open — закрываем, чтобы не склеивать со следующим чатом.
+                    stale = _row_to_appeal(row)
+                    stale.status = "handed_off" if stale.ticket_id else "answered"
+                    stale.updated_at = stamp
+                    stale.touched_at = now
+                    _apply_appeal(row, stale)
+                    row = None
 
                 if appeal is None:
                     appeal = Appeal(
@@ -271,10 +283,9 @@ class AppealStore:
                     appeal.ticket_id = ticket_id
                 appeal.updated_at = stamp
                 appeal.touched_at = now
+                # Пока клиент в чате — оставляем open; закрытие — POST /appeals/close.
                 if handed or ticket_id:
                     appeal.status = "handed_off"
-                elif replies:
-                    appeal.status = "answered"
                 else:
                     appeal.status = "open"
 
@@ -295,6 +306,152 @@ class AppealStore:
                 db.commit()
                 return appeal
 
+    def close_open(self, msisdn: str) -> dict | None:
+        """Закрыть текущий чат: open → answered (или удалить пустое). Следующий чат — новое обращение."""
+        stamp = _now_iso()
+        now = time()
+        with self._lock:
+            with self.session() as db:
+                row = db.scalars(
+                    select(AppealRow)
+                    .where(AppealRow.msisdn == msisdn, AppealRow.status == "open")
+                    .order_by(AppealRow.updated_at.desc())
+                    .limit(1)
+                ).first()
+                if row is None:
+                    return None
+                appeal = _row_to_appeal(row)
+                if not appeal.messages:
+                    db.delete(row)
+                    db.commit()
+                    return None
+                appeal.status = "handed_off" if appeal.ticket_id else "answered"
+                appeal.updated_at = stamp
+                appeal.touched_at = now
+                _apply_appeal(row, appeal)
+                db.commit()
+                return appeal.summary()
+
+    def reopen(self, msisdn: str, appeal_id: str) -> Appeal | None:
+        """Продолжить существующее обращение: закрыть другие open и снова открыть выбранное.
+
+        handed_off продолжать нельзя (уже передано оператору).
+        """
+        stamp = _now_iso()
+        now = time()
+        with self._lock:
+            with self.session() as db:
+                row = db.scalars(
+                    select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
+                ).first()
+                if row is None:
+                    return None
+                appeal = _row_to_appeal(row)
+                if appeal.status == "handed_off":
+                    return None
+
+                # Другие открытые чаты этого абонента закрываем, чтобы запись шла в resumed.
+                others = db.scalars(
+                    select(AppealRow).where(
+                        AppealRow.msisdn == msisdn,
+                        AppealRow.status == "open",
+                        AppealRow.id != appeal_id,
+                    )
+                ).all()
+                for other in others:
+                    stale = _row_to_appeal(other)
+                    if not stale.messages:
+                        db.delete(other)
+                        continue
+                    stale.status = "handed_off" if stale.ticket_id else "answered"
+                    stale.updated_at = stamp
+                    stale.touched_at = now
+                    _apply_appeal(other, stale)
+
+                appeal.status = "open"
+                appeal.updated_at = stamp
+                appeal.touched_at = now
+                _apply_appeal(row, appeal)
+                db.commit()
+                return appeal
+
+    def append_assistant(
+        self,
+        *,
+        msisdn: str,
+        appeal_id: str,
+        events: list[dict],
+    ) -> Appeal | None:
+        """Добавить ответ ассистента без пользовательского сообщения (прогрев при resume)."""
+        replies = events_to_messages(events)
+        if not replies:
+            return None
+        stamp = _now_iso()
+        now = time()
+        with self._lock:
+            with self.session() as db:
+                row = db.scalars(
+                    select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
+                ).first()
+                if row is None:
+                    return None
+                appeal = _row_to_appeal(row)
+                if appeal.status == "handed_off":
+                    return None
+                appeal.messages.extend(replies)
+                if len(appeal.messages) > MAX_MESSAGES_PER_APPEAL:
+                    appeal.messages = appeal.messages[-MAX_MESSAGES_PER_APPEAL:]
+                appeal.updated_at = stamp
+                appeal.touched_at = now
+                if appeal.status != "open":
+                    appeal.status = "open"
+                _apply_appeal(row, appeal)
+                db.commit()
+                return appeal
+
+    def chat_history(self, msisdn: str, appeal_id: str, *, limit: int = 40) -> list[dict]:
+        """История для контекста LLM: [{role, content}, ...] с проверкой владельца."""
+        detail = self.get_for(msisdn, appeal_id)
+        if detail is None:
+            return []
+        out: list[dict] = []
+        for item in detail.get("messages") or []:
+            role = item.get("role")
+            text = str(item.get("text") or "").strip()
+            kind = item.get("kind") or "message"
+            if not text or role not in {"user", "assistant"}:
+                continue
+            if kind in {"error", "resume"}:
+                continue
+            if _is_resume_noise(text):
+                continue
+            out.append({"role": role, "content": text})
+        return out[-limit:]
+
+    def scrub_resume_noise(self, msisdn: str, appeal_id: str) -> None:
+        """Убрать из БД уже записанный мусор прогрева (промпт-факты)."""
+        stamp = _now_iso()
+        now = time()
+        with self._lock:
+            with self.session() as db:
+                row = db.scalars(
+                    select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
+                ).first()
+                if row is None:
+                    return
+                appeal = _row_to_appeal(row)
+                cleaned = [
+                    m for m in appeal.messages
+                    if m.kind != "resume" and not _is_resume_noise(m.text)
+                ]
+                if len(cleaned) == len(appeal.messages):
+                    return
+                appeal.messages = cleaned
+                appeal.updated_at = stamp
+                appeal.touched_at = now
+                _apply_appeal(row, appeal)
+                db.commit()
+
     def list_for(self, msisdn: str) -> list[dict]:
         with self._lock:
             with self.session() as db:
@@ -314,8 +471,41 @@ class AppealStore:
                 return _row_to_appeal(row).detail() if row else None
 
 
+def _is_resume_noise(text: str) -> bool:
+    """Служебные/промпт-тексты прогрева — не для абонента и не в историю."""
+    raw = str(text or "")
+    if "подтверди готовность" in raw.casefold():
+        return True
+    if "абонент вернулся к этому же диалогу" in raw.casefold():
+        return True
+    if "кратко по истории:" in raw.casefold():
+        return True
+    return False
+
+
+def _resume_reply(appeal: Appeal, history: list[dict]) -> str:
+    """Короткий ответ абоненту. Без промптов и без synthesize(facts)."""
+    topic = (appeal.title or "обращению").strip()
+    last_user = next(
+        (
+            h["content"] for h in reversed(history)
+            if h.get("role") == "user" and not _is_resume_noise(h.get("content") or "")
+        ),
+        "",
+    )
+    if last_user:
+        return (
+            f"Продолжаем по теме «{topic}». "
+            f"Я вижу нашу переписку и готов помочь дальше — напишите, что ещё уточнить."
+        )
+    return (
+        f"Продолжаем по теме «{topic}». "
+        "Готов помочь дальше — напишите, что ещё уточнить."
+    )
+
+
 def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> AppealStore | None:
-    """GET /appeals и GET /appeals/{id}. Без MOTIV_DATABASE_URL маршруты не ставятся."""
+    """GET /appeals, GET /appeals/{id}, POST /appeals/close, POST /appeals/{id}/resume."""
     if store is None:
         if not (os.getenv("MOTIV_DATABASE_URL") or "").strip():
             return None
@@ -331,10 +521,55 @@ def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> Appeal
             raise HTTPException(401, "Требуется действующая сессия абонента")
         return session
 
+    def _encode(event: dict) -> str:
+        return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
     @app.get("/appeals")
     async def list_appeals(request: Request):
         session = _session(request)
         return {"results": store.list_for(session.number)}
+
+    @app.post("/appeals/close")
+    async def close_appeal(request: Request):
+        session = _session(request)
+        closed = store.close_open(session.number)
+        return {"closed": closed}
+
+    @app.post("/appeals/{appeal_id}/resume")
+    async def resume_appeal(appeal_id: str, request: Request):
+        """Продолжить чат: reopen в Postgres + краткий ответ с учётом истории."""
+        session = _session(request)
+        detail = store.get_for(session.number, appeal_id)
+        if detail is None:
+            raise HTTPException(404, "Обращение не найдено")
+        if detail.get("status") == "handed_off":
+            raise HTTPException(409, "Обращение уже передано оператору")
+
+        async def stream():
+            yield _encode({"type": "status", "label": "Изучаю историю обращения…"})
+            # Уже попавший в БД мусор прогрева (промпт-факты) вычищаем при продолжении.
+            store.scrub_resume_noise(session.number, appeal_id)
+            reopened = store.reopen(session.number, appeal_id)
+            if reopened is None:
+                yield _encode({"type": "error", "text": "Не удалось продолжить это обращение"})
+                return
+
+            history = store.chat_history(session.number, appeal_id)
+            # Восстанавливаем контекст интентов для следующих реплик в /chat.
+            intents = [str(i) for i in (reopened.intents or []) if i]
+            session.previous = tuple(i for i in intents if i not in {"clarify", "off_topic"})
+
+            yield _encode({"type": "status", "label": "Готовлю ответ…"})
+            # Только абонентский текст. synthesize(facts) сюда нельзя — он возвращает
+            # служебные строки как «ответ» и они утекали в UI.
+            text = _resume_reply(reopened, history)
+            yield _encode({"type": "message", "text": text})
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/appeals/{appeal_id}")
     async def get_appeal(appeal_id: str, request: Request):
