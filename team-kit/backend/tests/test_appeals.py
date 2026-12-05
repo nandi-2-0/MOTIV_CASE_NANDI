@@ -5,6 +5,8 @@ import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import blake2b
+from threading import Event
+from unittest.mock import patch
 
 import httpx
 from sqlalchemy import text
@@ -85,6 +87,65 @@ class AppealsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(results[0]["status"], "open")
         self.assertEqual(results[1]["status"], "answered")
+
+    async def test_close_clears_dialogue_only_after_history_is_saved(self):
+        headers = await login(self.client, "9000000001")
+        session = self.app.state.stand.session(headers["Authorization"])
+        store = self.app.state.appeals
+        profile = (await self.client.get("/profile", headers=headers)).json()
+        first_question = "Сколько стоит услуга?"
+        short_reply = "Роуминг"
+        saving = Event()
+        release = Event()
+        record = store.record_turn
+
+        def delayed_record(**kwargs):
+            saving.set()
+            if not release.wait(5):
+                raise TimeoutError("Тест не разблокировал запись хода")
+            return record(**kwargs)
+
+        with patch.object(store, "record_turn", side_effect=delayed_record):
+            turn = asyncio.create_task(self.client.post("/chat", headers=headers, json={"message": first_question}))
+            try:
+                self.assertTrue(await asyncio.to_thread(saving.wait, 5))
+                rejected = await self.client.post("/appeals/close", headers=headers)
+                self.assertEqual(rejected.status_code, 409)
+                self.assertEqual(session.pending_request, first_question)
+            finally:
+                release.set()
+                first = await turn
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(session.unresolved_turns, 1)
+
+        with patch.object(store, "close_open", side_effect=RuntimeError("history unavailable")):
+            failed = await self.client.post("/appeals/close", headers=headers)
+        self.assertEqual(failed.status_code, 503)
+        self.assertEqual(session.pending_request, first_question)
+        self.assertEqual(session.unresolved_turns, 1)
+        old = store.list_for(session.number)[0]
+        self.assertEqual(old["status"], "open")
+
+        closed = await self.client.post("/appeals/close", headers=headers)
+        self.assertEqual(closed.status_code, 200)
+        self.assertEqual(closed.json()["closed"]["id"], old["id"])
+        self.assertEqual((session.previous, session.previous_kb, session.pending_request, session.unresolved_turns),
+                         ((), "", "", 0))
+        self.assertEqual((await self.client.get("/profile", headers=headers)).json(), profile)
+        repeated = await self.client.post("/appeals/close", headers=headers)
+        self.assertEqual(repeated.json(), {"closed": None})
+
+        new_chat = await self.client.post("/chat", headers=headers, json={"message": short_reply})
+        listed = store.list_for(session.number)
+        self.assertEqual({item["status"] for item in listed}, {"answered", "open"})
+        new = next(item for item in listed if item["status"] == "open")
+        for appeal_id, question in ((old["id"], first_question), (new["id"], short_reply)):
+            history = store.get_for(session.number, appeal_id)["messages"]
+            self.assertEqual([m["text"] for m in history if m["role"] == "user"], [question])
+
+        fresh_headers = await login(self.client, "9000000001")
+        fresh_chat = await self.client.post("/chat", headers=fresh_headers, json={"message": short_reply})
+        self.assertEqual(decode_events(new_chat), decode_events(fresh_chat))
 
     async def test_resume_reopens_same_appeal(self):
         headers = await login(self.client, "9000000001")

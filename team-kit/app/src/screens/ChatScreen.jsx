@@ -93,6 +93,9 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   const [followups, setFollowups] = useState(null);
   const [handoffOffer, setHandoffOffer] = useState(null);
   const [handoffPending, setHandoffPending] = useState(false);
+  const [closeState, setCloseState] = useState(null);
+  const closing = useRef(false);
+  const activeTurn = useRef(null);
   const actionScope = useActionScope();
   const actionEpoch = useRef(0);
   const sessionIdentity = useSyncExternalStore(subscribeSession, getSessionIdentity);
@@ -112,7 +115,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   useLayoutEffect(() => {
     const body = chatBodyRef.current;
     body.scrollTop = body.scrollHeight;
-  }, [messages, waiting, followups, handoffOffer, handoffPending]);
+  }, [messages, waiting, followups, handoffOffer, handoffPending, closeState]);
 
   const push = (m) => {
     const id = nid();
@@ -202,9 +205,19 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
     }
   };
 
+  const trackTurn = useCallback(() => {
+    let resolve;
+    const done = new Promise((finish) => { resolve = finish; });
+    activeTurn.current = done;
+    return () => {
+      if (activeTurn.current === done) activeTurn.current = null;
+      resolve();
+    };
+  }, []);
+
   const sendMessage = useCallback(async (raw) => {
     const text = (raw !== undefined ? raw : draftRef.current).trim();
-    if (!text || busy || listening || actionScope.pending()) return;
+    if (!text || activeTurn.current || closing.current || closeState || listening || actionScope.pending()) return;
     setHandoffOffer(null);
     const turn = ++followupTurn.current;
     setFollowups(null);
@@ -226,6 +239,9 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
     setWaiting(true);
     const token = getToken();
     const identity = getSessionIdentity();
+    const epoch = actionEpoch.current;
+    const current = () => actionScope.current() && epoch === actionEpoch.current;
+    const finish = trackTurn();
     let questions = [];
     let answerId;
     let completed = true;
@@ -235,7 +251,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
           completed = false;
           break;
         }
-        if (!ev || !ev.type || ev.type === 'status') continue;
+        if (!current() || !ev || !ev.type || ev.type === 'status') continue;
         setWaiting(false);
         if (ev.type === 'message' || ev.type === 'card') {
           questions = Array.isArray(ev.followups)
@@ -253,17 +269,20 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
           push({ role: 'assistant', error: true, text: ev.text });
         }
       }
-      if (completed && answerId && questions.length && identity === getSessionIdentity()
+      if (current() && completed && answerId && questions.length && identity === getSessionIdentity()
           && token === getToken() && turn === followupTurn.current) {
         setFollowups({ identity, answerId, questions });
       }
     } catch (e) {
-      push({ role: 'assistant', error: true, text: `Агент недоступен: ${e.message}` });
+      if (current()) push({ role: 'assistant', error: true, text: `Агент недоступен: ${e.message}` });
     } finally {
-      setWaiting(false);
-      setBusy(false);
+      finish();
+      if (current()) {
+        setWaiting(false);
+        setBusy(false);
+      }
     }
-  }, [busy, listening, persona, actionScope, offerHandoff]);
+  }, [closeState, listening, persona, actionScope, offerHandoff, trackTurn]);
 
   // seed с Поддержки / главной — только prefill, без автоотправки
   useEffect(() => {
@@ -294,6 +313,9 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
     setPersona('assistant');
 
     let cancelled = false;
+    const epoch = actionEpoch.current;
+    const current = () => !cancelled && actionScope.current() && epoch === actionEpoch.current;
+    const finish = trackTurn();
     (async () => {
       setBusy(true);
       setWaiting(true);
@@ -301,7 +323,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
       try {
         for await (const ev of resumeAppealChat(appeal.id, token)) {
           if (cancelled || token !== getToken()) break;
-          if (!ev || !ev.type || ev.type === 'status') continue;
+          if (!current() || !ev || !ev.type || ev.type === 'status') continue;
           setWaiting(false);
           if (ev.type === 'message') {
             setMessages((prev) => [...prev, { id: nid(), time: now(), role: 'assistant', text: ev.text, buttons: ev.buttons }]);
@@ -310,7 +332,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
           }
         }
       } catch (e) {
-        if (!cancelled) {
+        if (current()) {
           setMessages((prev) => [...prev, {
             id: nid(),
             time: now(),
@@ -320,7 +342,8 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
           }]);
         }
       } finally {
-        if (!cancelled) {
+        finish();
+        if (current()) {
           setWaiting(false);
           setBusy(false);
           onConsumeResume?.();
@@ -329,9 +352,10 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
     })();
 
     return () => { cancelled = true; };
-  }, [resumeAppeal, onConsumeResume]);
+  }, [resumeAppeal, onConsumeResume, actionScope, trackTurn]);
 
   const onButton = (b) => {
+    if (closing.current || closeState) return;
     if (b.kind === 'reply') sendMessage(b.text || b.label);
     else if (b.kind === 'link' && b.url) {
       const url = withToken(b.url);
@@ -355,37 +379,52 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
     setTimeout(() => setCopiedId(null), 1500);
   };
 
-  const finishAppeal = () => {
-    // Закрываем текущий чат в «Мои обращения», чтобы следующий диалог стал новым.
-    closeAppeal().catch(() => {});
-  };
+  const finishAppeal = async (leave = false) => {
+    if (closing.current || actionScope.pending() || !actionScope.current()) return;
+    if (leave && !messagesRef.current.length && !activeTurn.current && !closeState) {
+      stopVoice();
+      onBack();
+      return;
+    }
 
-  const clear = () => {
+    closing.current = true;
+    setCloseState('closing');
     actionEpoch.current += 1;
+    followupTurn.current += 1;
+    setWaiting(false);
+    setFollowups(null);
     setHandoffOffer(null);
-    setHandoffPending(false);
     setTopUp(null);
     setSheet(null);
-    followupTurn.current += 1;
-    setFollowups(null);
     stopVoice();
-    finishAppeal();
-    setMessages([]);
-    setPersona('assistant');
-    setDraftMessage('');
-  };
-
-  const leave = () => {
-    actionScope.close();
-    stopVoice();
-    finishAppeal();
-    onBack();
+    try {
+      // Дочитываем старый поток, чтобы сервер успел записать его в прежнее обращение.
+      await activeTurn.current;
+      if (!actionScope.current()) return;
+      await closeAppeal();
+      if (!actionScope.current()) return;
+      onConsumeResume?.();
+      if (leave) {
+        actionScope.close();
+        onBack();
+        return;
+      }
+      setMessages([]);
+      setDraftMessage('');
+      setPersona('assistant');
+      setCloseState(null);
+    } catch (error) {
+      if (actionScope.current()) setCloseState('failed');
+    } finally {
+      closing.current = false;
+      if (actionScope.current()) setBusy(false);
+    }
   };
 
   return (
     <>
       <div className="conv">
-        <button className="conv-back" onClick={leave} aria-label="Назад"><IconBack /></button>
+        <button className="conv-back" onClick={() => finishAppeal(true)} disabled={closeState === 'closing' || handoffPending} aria-label="Назад"><IconBack /></button>
         <div className="conv-av">
           <img src={`${process.env.PUBLIC_URL}/${persona === 'operator' ? 'operator.jpg' : 'assistent.jpg'}`} alt="" />
         </div>
@@ -393,7 +432,12 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
           <div className="conv-name">{persona === 'operator' ? 'Оператор поддержки' : 'Виртуальный ассистент'}</div>
           <div className="conv-status online">● {persona === 'operator' ? 'Оператор в курсе вашего вопроса' : 'Онлайн'}</div>
         </div>
-        {messages.length > 0 && <button className="conv-clear" onClick={clear}>Очистить</button>}
+        {(messages.length > 0 || closeState) && (
+          <button type="button" className="conv-clear" onClick={() => finishAppeal()}
+            disabled={closeState === 'closing' || handoffPending}>
+            {closeState === 'closing' ? 'Закрываем…' : closeState === 'failed' ? 'Повторить очистку' : 'Очистить'}
+          </button>
+        )}
       </div>
 
       <div className="screen-body chat-body" ref={chatBodyRef}>
@@ -480,6 +524,10 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
           </div>
         )}
         {waiting && <FoxJumping />}
+        {closeState === 'closing' && <p className="version" role="status">Закрываем обращение…</p>}
+        {closeState === 'failed' && (
+          <p className="version" role="alert">Не удалось закрыть обращение. Повторите очистку, чтобы начать новый разговор.</p>
+        )}
       </div>
 
       {voiceError && <p className="voice-error" role="status">{voiceError}</p>}
@@ -492,6 +540,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
             rows={1}
             maxLength={4000}
             value={draftMessage}
+            disabled={Boolean(closeState)}
             onChange={(e) => setDraftMessage(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -503,7 +552,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
             aria-label="Текст сообщения"
           />
           {supported && (
-            <button type="button" className="voice-btn" onClick={startVoice} disabled={busy}
+            <button type="button" className="voice-btn" onClick={startVoice} disabled={busy || Boolean(closeState)}
               aria-label="Голосовой ввод">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
                 <rect x="9" y="2" width="6" height="13" rx="3" />
@@ -511,7 +560,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
               </svg>
             </button>
           )}
-          <button className="send-btn" disabled={!draftMessage.trim() || busy || handoffPending} onClick={() => sendMessage()} aria-label="Отправить">
+          <button className="send-btn" disabled={!draftMessage.trim() || busy || handoffPending || Boolean(closeState)} onClick={() => sendMessage()} aria-label="Отправить">
             <IconSend />
           </button>
         </div>
