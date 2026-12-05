@@ -1,13 +1,23 @@
 // Клиент стенда Мотива: вход (по образцу S-02), профиль, база знаний, действия с услугами.
-// В Compose /api обслуживает локальный демостенд. Доступ реальной команды хранится на сервере.
+// Адрес и доступ команды задаются при сборке: REACT_APP_STAND_URL, REACT_APP_CLIENT_ID, REACT_APP_CLIENT_SECRET.
+// В локальном Compose стенд часто за /api; в проде — https://hackathon.motivtelecom.ru.
 // Токен абонента можно передать в адресе, как в WebView приложения: ?token=<access_token>
 
-// Пустая строка — стенд на том же адресе, что и приложение (демо-сборка на стенде: /app/).
 const RAW_URL = process.env.REACT_APP_STAND_URL;
 export const STAND_URL = (RAW_URL === undefined ? 'http://localhost:8080' : RAW_URL).replace(/\/$/, '');
+const CLIENT_ID = process.env.REACT_APP_CLIENT_ID || 'demo';
+const CLIENT_SECRET = process.env.REACT_APP_CLIENT_SECRET || 'demo';
 const KEY = 'motiv_stand_session';
 const DEMO = process.env.REACT_APP_MOTIV_DEMO === '1';
 export const READ_ONLY = process.env.REACT_APP_MOTIV_READ_ONLY === '1';
+
+// Basic из ASCII client_id:client_secret (как curl -u). Не использовать btoa на произвольном Unicode.
+function basicAuth(id, secret) {
+  const raw = `${id}:${secret}`;
+  let bin = '';
+  for (let i = 0; i < raw.length; i += 1) bin += String.fromCharCode(raw.charCodeAt(i) & 0xff);
+  return `Basic ${btoa(bin)}`;
+}
 
 // Ошибка стенда: { status, code, message } — тексты можно показывать абоненту.
 export class StandError extends Error {
@@ -57,7 +67,8 @@ async function tokenRequest(params) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      ...(DEMO && !READ_ONLY ? { Authorization: 'Basic ' + btoa('demo:demo') } : {}),
+      // READ_ONLY (/api → backend) без Basic; иначе client_id:client_secret (demo или команда)
+      ...(!READ_ONLY ? { Authorization: basicAuth(CLIENT_ID, CLIENT_SECRET) } : {}),
     },
     body: new URLSearchParams(params).toString(),
   });
@@ -90,12 +101,13 @@ async function refresh() {
   save({ ...previous, access_token: t.access_token, refresh_token: t.refresh_token });
 }
 
-async function call(path, { method = 'GET', body, query } = {}, retried = false) {
+async function call(path, { method = 'GET', body, query, signal } = {}, retried = false) {
   if (!session) throw new StandError(401, { message: 'Нужно войти' });
   const previous = session;
   const qs = query ? '?' + new URLSearchParams(query).toString() : '';
   const r = await fetch(`${STAND_URL}${path}${qs}`, {
     method,
+    signal,
     headers: { Authorization: `Bearer ${previous.access_token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -103,7 +115,7 @@ async function call(path, { method = 'GET', body, query } = {}, retried = false)
   if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
   if (r.status === 401 && data.code === 10121 && method === 'GET' && !retried) {
     await refresh();
-    return call(path, { method, body, query }, true);
+    return call(path, { method, body, query, signal }, true);
   }
   if (!r.ok) throw new StandError(r.status, data);
   return data;
@@ -111,7 +123,9 @@ async function call(path, { method = 'GET', body, query } = {}, retried = false)
 
 // --- методы стенда ---
 export const getProfile = () => call('/profile');
-export const searchKb = (q, limit = 5) => call('/kb/search', { query: { q, limit } });
+/** GET /kb/search?q=&limit= — opts.signal для отмены при debounce. */
+export const searchKb = (q, limit = 5, opts = {}) =>
+  call('/kb/search', { query: { q, limit }, signal: opts.signal });
 export const checkService = (serviceId, action, proposalId) =>
   call('/services/check', { method: 'POST', body: { service_id: serviceId, action,
     ...(DEMO ? { proposal_id: proposalId } : {}) } });
