@@ -110,22 +110,65 @@ function AskAgentButton({ query, onClick }) {
   );
 }
 
+/** Текст статьи: абзацы и маркеры «- ». */
+function formatArticleText(text) {
+  const raw = String(text || '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return null;
+  const blocks = raw.split(/\n{2,}/);
+  return blocks.map((block, bi) => {
+    const lines = block.split('\n').map((l) => l.trimEnd());
+    const isList = lines.length > 0 && lines.every((l) => !l.trim() || /^[-•]\s+/.test(l.trim()));
+    if (isList) {
+      return (
+        <ul key={bi} className="kb-sheet-list">
+          {lines.filter((l) => l.trim()).map((line, li) => (
+            <li key={li}>{line.trim().replace(/^[-•]\s+/, '')}</li>
+          ))}
+        </ul>
+      );
+    }
+    return (
+      <p key={bi} className="kb-sheet-p">
+        {lines.map((line, li) => (
+          <React.Fragment key={li}>
+            {li > 0 && <br />}
+            {/^[-•]\s+/.test(line.trim()) ? (
+              <span className="kb-sheet-bullet">{line.trim().replace(/^[-•]\s+/, '')}</span>
+            ) : (
+              line
+            )}
+          </React.Fragment>
+        ))}
+      </p>
+    );
+  });
+}
+
 function ArticleSheet({ article, onClose, onAskAgent }) {
   if (!article) return null;
   return (
     <div className="sheet-backdrop" onClick={onClose}>
-      <div className="sheet kb-sheet" onClick={(e) => e.stopPropagation()}>
-        <div className="sheet-tt">{article.title || 'Статья'}</div>
-        {article.section && <div className="kb-sheet-section">{article.section}</div>}
-        <div className="kb-sheet-body">{article.text}</div>
-        <div className="sheet-btns kb-sheet-btns">
-          <button type="button" className="btn-ghost" onClick={onClose}>Закрыть</button>
+      <div className="sheet kb-sheet" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+        <div className="kb-sheet-handle" aria-hidden="true" />
+        <div className="kb-sheet-head">
+          <div className="kb-sheet-head-row">
+            <div className="kb-sheet-tt">{article.title || 'Статья'}</div>
+            <button type="button" className="kb-sheet-close" onClick={onClose} aria-label="Закрыть">
+              ×
+            </button>
+          </div>
+          {article.section ? <span className="kb-sheet-badge">{article.section}</span> : null}
+        </div>
+        <div className="kb-sheet-scroll">
+          {formatArticleText(article.text)}
+        </div>
+        <div className="kb-sheet-btns">
           <button
             type="button"
-            className="btn-fill"
+            className="kb-sheet-ask"
             onClick={() => onAskAgent(draftFromArticle(article))}
           >
-            Не помогло — спросить у ассистента
+            Спросить у ассистента
           </button>
         </div>
       </div>
