@@ -16,7 +16,7 @@ services:
     environment:
       MOTIV_DEMO: "0"
       MOTIV_OFFICIAL_READ: "1"
-      MOTIV_OFFICIAL_MODEL: ${MOTIV_OFFICIAL_MODEL:-gigachat}
+      MOTIV_OFFICIAL_MODEL: ${MOTIV_OFFICIAL_MODEL:-deepseek}
     secrets:
       - motiv_stand
       - gigachat_api_key
