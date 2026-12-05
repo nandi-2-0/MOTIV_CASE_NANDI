@@ -1,11 +1,26 @@
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: motiv
+      POSTGRES_USER: motiv
+      POSTGRES_PASSWORD: ${MOTIV_PG_PASSWORD:-motiv}
+    volumes:
+      - motiv_appeals_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U motiv -d motiv"]
+      interval: 5s
+      timeout: 5s
+      retries: 18
+      start_period: 10s
+    restart: unless-stopped
+
   app:
     build:
       context: ./app
       args:
         MOTIV_READ_ONLY: "1"
-        # READ_ONLY: браузер только в /api → backend (секреты команды в .secrets/motiv_stand.env).
-        # Не подставлять STAND_URL/CLIENT_* из .env: иначе oauth уйдёт на hackathon без Basic → 401.
+        # Прод: same-origin /api → агент (oauth, chat, appeals). Не подставлять STAND_URL из .env.
         REACT_APP_STAND_URL: /api
         REACT_APP_AGENT_URL: /api/chat
         REACT_APP_CLIENT_ID: demo
@@ -13,10 +28,16 @@ services:
         REACT_APP_MOTIV_DEMO: ""
     ports: ["127.0.0.1:3011:80"]
     depends_on:
-      - agent
+      agent:
+        condition: service_healthy
     restart: unless-stopped
 
   agent:
+    # Временный root только для переноса secrets 0600 в tmpfs; entrypoint
+    # сбрасывает UID до motiv перед миграциями и запуском uvicorn.
+    user: "0:0"
+    tmpfs:
+      - /run/motiv-secrets:mode=0700
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -24,13 +45,35 @@ services:
       MOTIV_DEMO: "0"
       MOTIV_OFFICIAL_READ: "1"
       MOTIV_OFFICIAL_MODEL: ${MOTIV_OFFICIAL_MODEL:-deepseek}
+      # Postgres в этой же compose-сети (сервис db). Пароль — MOTIV_PG_PASSWORD в team-kit/.env на сервере.
+      MOTIV_DATABASE_URL: postgresql://motiv:${MOTIV_PG_PASSWORD:-motiv}@db:5432/motiv
+      # Same-origin через nginx /api — CORS для localhost в проде не нужен.
+      MOTIV_CORS_ORIGINS: ""
     secrets:
       - motiv_stand
       - gigachat_api_key
       - gigachat_ca
       - gigachat_https_proxy
       - deepseek_api_key
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 45s
     restart: unless-stopped
+
+volumes:
+  motiv_appeals_pg:
 
 secrets:
   motiv_stand:

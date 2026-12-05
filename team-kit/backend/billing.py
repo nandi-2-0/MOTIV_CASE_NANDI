@@ -69,11 +69,19 @@ class IncompleteBilling(Exception):
 def decimal_value(value: object) -> Decimal | None:
     if type(value) not in (int, float, str, Decimal):
         return None
+    if isinstance(value, str) and len(value) > 128:
+        return None
+    if isinstance(value, int) and value.bit_length() > 64:
+        return None
     try:
         result = Decimal(str(value))
-    except InvalidOperation:
+    except (InvalidOperation, ValueError):
         return None
-    return result if result.is_finite() else None
+    if not result.is_finite() or len(result.as_tuple().digits) > 64:
+        return None
+    if not result:
+        return Decimal(0)
+    return result if -18 <= result.adjusted() <= 18 else None
 
 
 def kopecks(value: object) -> int | None:

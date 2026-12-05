@@ -49,10 +49,12 @@ class GigaChatTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events[1]["rows"][0]["value"], "133,54 ₽")
             self.assertEqual([str(req.url) for req in requests], [OAUTH_URL, CHAT_URL, CHAT_URL])
             health = (await client.get("/health")).json()
-            self.assertEqual(health["gigachat_trial"]["input_tokens"], 602)
-            self.assertEqual(health["gigachat_trial"]["cached_input_tokens"], 160)
-            self.assertEqual(health["gigachat_trial"]["output_tokens"], 62)
-            self.assertEqual(health["last_chat"]["route"], "strong")
+            self.assertNotIn("gigachat_trial", health)
+            self.assertNotIn("last_chat", health)
+            self.assertEqual(trial.status()["input_tokens"], 602)
+            self.assertEqual(trial.status()["cached_input_tokens"], 160)
+            self.assertEqual(trial.status()["output_tokens"], 62)
+            self.assertEqual(app.state.metrics[-1]["route"], "strong")
 
     async def test_oauth_failure_does_not_send_completion_or_retry(self):
         requests = []

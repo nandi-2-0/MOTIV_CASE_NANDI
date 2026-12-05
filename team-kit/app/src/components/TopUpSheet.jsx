@@ -81,7 +81,7 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
               Откройте страницу оплаты и нажмите «Оплатить». Это делает человек, не агент. Потом вернитесь сюда.
             </div>
             <a className="btn-fill btn-block" style={{ textAlign: 'center', textDecoration: 'none' }}
-              href={withToken(link.url)} target="_blank" rel="noopener noreferrer">Перейти к оплате</a>
+              href={withToken(link.url, true) || undefined} target="_blank" rel="noopener noreferrer">Перейти к оплате</a>
             <div className="sheet-btns">
               <button className="btn-ghost" style={{ flex: 1 }} disabled={busy} onClick={verify}>Проверить оплату</button>
               <button className="btn-ghost" onClick={onClose}>Закрыть</button>

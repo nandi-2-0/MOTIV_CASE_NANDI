@@ -55,6 +55,10 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(event.get("buttons") for event in events))
             card = next(event for event in events if event["type"] == "card")
             self.assertEqual({row["value"] for row in card["rows"]}, {"5.25 ГБ", "184 Мин"})
+            self.assertGreater(trial.attempted, 0)
+            self.assertIn("Какие были последние пополнения?", events[-1]["followups"])
+            self.assertIn("Почему не работает мобильный интернет?", events[-1]["followups"])
+            self.assertFalse(any("followups" in ev for ev in events[:-1]))
 
             events = decode_events(await client.post("/chat", headers=headers, json={"message": "Посмотри мои расходы"}))
             self.assertIn("По какой услуге или категории", events[1]["text"])
@@ -119,7 +123,8 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
                 events = decode_events(await client.post("/chat", headers=headers, json={"message": prompt}))
                 self.assertEqual(events[1]["rows"][0]["value"], "133,54 ₽")
             self.assertEqual(len(requests), 1)
-            status = (await client.get("/health")).json()["deepseek_trial"]
+            self.assertNotIn("deepseek_trial", (await client.get("/health")).json())
+            status = trial.status()
             self.assertEqual(status["input_tokens"], 290)
             self.assertEqual(status["remaining"], CALL_LIMIT - 1)
             call = app.state.metrics[-1]["calls"][0]

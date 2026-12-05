@@ -34,6 +34,33 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(headers.get("Authorization", "Bearer ").removeprefix("Bearer "), response.text)
         return events
 
+    async def test_followups_match_completed_card_kb_and_composite_answers(self):
+        headers = await login(self.client, "9000000001")
+        for prompt, expected, excluded in (
+            ("Какой у меня баланс?", "Когда следующее списание?", "Какой у меня баланс?"),
+            ("Как настроить APN?", "Как настроить режим модема?", "Как настроить точку доступа APN?"),
+            ("Сколько денег осталось и когда следующее списание?",
+             "Хватит ли денег на абонплату?", "Когда следующее списание?"),
+        ):
+            with self.subTest(prompt=prompt):
+                events = await self.post_chat(headers, prompt)
+                self.assertEqual([i for i, ev in enumerate(events) if "followups" in ev], [len(events) - 1])
+                questions = events[-1]["followups"]
+                self.assertIn(expected, questions)
+                self.assertNotIn(excluded, questions)
+                self.assertLessEqual(len(questions), 3)
+                self.assertEqual(len(set(questions)), len(questions))
+
+        events = await self.post_chat(headers, "Какие услуги подключены к моему номеру?")
+        self.assertIn("Уточните название услуги", events[-1]["text"])
+        self.assertTrue(events[-1]["followups"])
+        self.assertTrue(all(question.startswith("Сколько стоит услуга «")
+                            for question in events[-1]["followups"]))
+
+        events = await self.post_chat(headers, "Позовите оператора")
+        self.assertTrue(any(event["type"] == "handoff" for event in events))
+        self.assertFalse(any("followups" in event for event in events))
+
     async def test_invalid_token_is_rejected(self):
         before = len(self.journal)
         response = await self.client.post(

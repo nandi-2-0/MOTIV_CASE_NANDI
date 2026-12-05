@@ -1,4 +1,7 @@
 services:
+  db:
+    ports: !reset []
+
   app:
     build:
       args:
@@ -7,6 +10,9 @@ services:
       - "127.0.0.1:3003:80"
 
   agent:
+    user: "0:0"
+    tmpfs:
+      - /run/motiv-secrets:mode=0700
     ports: !reset []
     environment:
       MOTIV_DEMO: "0"

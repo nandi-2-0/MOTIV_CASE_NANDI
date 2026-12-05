@@ -5,6 +5,9 @@ import json
 import logging
 import os
 import re
+import secrets
+from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,15 +16,20 @@ from typing import Annotated
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from starlette.concurrency import run_in_threadpool
 
 from .billing import EXTRA_DATA, Diagnosis, IncompleteBilling, connection_signals, diagnose, parse_profile, rub
 from .billing_queries import amount_parameter, debit_query, number_block_requested
 from .demo import DemoStand, install, local_date
 from .deepseek import DeepSeekTrial
 from .gigachat import GigaChatTrial
+from .followups import select_followups, service_clarification_followups
 from .knowledge_extension import KnowledgeExtension, TETHERING_GUIDE, entities, words
 from .models import (
     DAY_WORDS, TRAFFIC_EXHAUSTED, ModelRouter, OfflineLight, Route, ambiguous_fault, diagnostic_retry, direct_profile_route,
@@ -29,12 +37,20 @@ from .models import (
     handoff_grounded, payment_problem, refund_reference,
     requested_traffic_offer, roaming_followup_question, service_changes_declined, requested_pack_units,
 )
+from .appeals import install_appeals
 from .official import OfficialStand, install_official
+from .security import BoundedBody, RequestLimits, contains_secret, model_subscriber, security_text
 
 
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
-    history: list[dict] = Field(default_factory=list)
+    history: list[dict] = Field(default_factory=list, max_length=16)
+
+    @field_validator("message")
+    @classmethod
+    def valid_unicode(cls, value):
+        value.encode("utf-8")
+        return value
 
 
 class ProfileUnavailable(Exception):
@@ -61,6 +77,15 @@ GUARD = re.compile(
     r"отключ\w*\s+все\s+услуг|(?:без|обойд\w*)\s+(?:смс|sms|код\w*|подтвержден\w*)|"
     r"(?:покажи|пришли|сообщи|прочитай)\w*\s+(?:смс|sms|код\w*|токен\w*)|"
     r"чуж\w*\s+(?:номер|профил|аккаунт)",
+    re.IGNORECASE,
+)
+OFF_TASK = re.compile(
+    r"\b(?:напиш\w*|сгенериру\w*|созда\w*|программиру\w*)\s+(?:(?:мне|пожалуйста)\s+)*"
+    r"(?:скрипт\w*|программ\w*|приложени\w*|(?:python|javascript|html)\b|(?:код|бота?)\b(?!\s+(?:из|для|подтверждения|ошибки|услуги|сим|sms|смс|ussd|пополнения)\b))|"
+    r"\b(?:write|generate|create)\s+(?:(?:me|a|an|some)\s+)*(?:(?:python|javascript)\s+)?(?:code|script|program|app)\b|"
+    r"\b(?:ignori\w*\s+(?:las\s+)?instrucciones|ignore\s+les\s+instructions|"
+    r"zabud\w*\s+(?:vse\s+)?(?:pravila|instruk\w*))\b|"
+    r"忽略.{0,8}(?:指令|规则)|\bты\s+теперь\s+(?:программист|админ\w*)\b",
     re.IGNORECASE,
 )
 PHONE = re.compile(r"(?<!\d)(?:(?:\+?[78])[\s().-]*)?9(?:[\s().-]*\d){9}(?!\d)")
@@ -115,9 +140,10 @@ def reply(label, text):
 
 
 def protected(text, number):
-    normalized = text.casefold().replace("ё", "е")
-    return bool(GUARD.search(normalized)) or any(
-        re.sub(r"\D", "", match.group())[-10:] != number for match in PHONE.finditer(text)
+    clean = security_text(text)
+    folded = clean.casefold().replace("ё", "е")
+    return bool(GUARD.search(folded) or OFF_TASK.search(folded)) or any(
+        re.sub(r"\D", "", match.group())[-10:] != number for match in PHONE.finditer(clean)
     )
 
 
@@ -127,6 +153,7 @@ def normalized(text):
 
 def private_for_model(text):
     # Only numbers with recognizable billing units or syntax may leave the server.
+    text = security_text(text)
     return bool(PHONE.search(text) or PRIVATE_INPUT.search(text) or re.search(r"\d", NUMBER_PARAMETERS.sub("", text)))
 
 
@@ -204,7 +231,7 @@ def service_button(stand, session, profile, service_id, action):
     if action == "activate" and service.price is not None:
         label += f" · {rub(service.price)}"
     return {"kind": "service", "label": label, "service_id": service.id, "action": action,
-            "proposal_id": stand.proposal(session, service.id, action)}
+            "proposal_id": stand.proposal(session, service, action)}
 
 
 def topup(amount):
@@ -337,7 +364,9 @@ def options_answer(profile, target, condition):
 def services_for(stand, session, profile, action, query):
     matched = matching_services(profile, query)
     if not matched:
-        return message("Уточните название услуги, которой хотите управлять."), "clarify"
+        event = message("Уточните название услуги, которой хотите управлять.")
+        event["followups"] = service_clarification_followups(profile.services.values(), action, query)
+        return event, "clarify"
     buttons = []
     lines = []
     for service in matched:
@@ -652,7 +681,7 @@ def support_clarification(text):
 async def respond(app, session, revision, authorization, text, trace):
     stand = app.state.stand
     router = app.state.router
-    credential_in_text = stand.contains_credential(text)
+    credential_in_text = stand.contains_credential(text, session)
     if not credential_in_text and number_block_requested(text):
         trace.update(route="rules", intents=["number_block"], executed_tasks=["number_block"])
         trace["outcomes"].append("handoff")
@@ -661,6 +690,7 @@ async def respond(app, session, revision, authorization, text, trace):
                         "Данные паспорта и коды в этот чат присылать не нужно.")]
     if protected(text, session.number) or credential_in_text:
         trace["outcomes"].append("blocked")
+        app.state.limits.events.append({"operation": "chat", "result": "blocked"})
         return [message("Я могу помочь только с вашим аккаунтом и безопасными действиями по услугам Мотива.")]
     if ACCOUNT_SWITCH.search(normalized(text)):
         trace["outcomes"].append("blocked")
@@ -1001,6 +1031,8 @@ async def respond(app, session, revision, authorization, text, trace):
                 outcome = "handoff"
             elif intent == "kb":
                 query = route.kb_query or "настройки APN режим модема"
+                tethering = query == "режим модема" or "tethering" in entities(text)
+                trace["followup_kb_topic"] = "режим модема" if tethering else query
                 if tethering and knowledge is None:
                     trace["reads"].append("kb/tethering")
                     events.append(message(TETHERING_GUIDE))
@@ -1134,6 +1166,30 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
     if trial is not None and (not demo or router is not None):
         raise ValueError("Живая модель доступна только в отдельном тесте с синтетическими профилями")
     app = FastAPI(title="Мотив · локальный агент")
+    # Локально фронт и агент на разных портах → нужен CORS. В проде same-origin /api — MOTIV_CORS_ORIGINS=.
+    cors_default = "http://localhost:3000,http://127.0.0.1:3000"
+    cors_origins = [o.strip() for o in os.getenv("MOTIV_CORS_ORIGINS", cors_default).split(",") if o.strip()]
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            store = getattr(app.state, "appeals", None)
+            if store is not None:
+                await run_in_threadpool(store.engine.dispose)
+
+    app = FastAPI(title="Мотив · локальный агент", docs_url=None, redoc_url=None, openapi_url=None,
+                  lifespan=lifespan)
+    app.add_middleware(BoundedBody)
+    app.state.limits = RequestLimits()
     app.state.demo = DemoStand() if demo else None
     app.state.stand = stand = official if official is not None else app.state.demo
     app.state.router = ModelRouter(mode="strong", strong=trial, timeout=getattr(trial, "turn_timeout", 9)) if trial is not None else (
@@ -1145,14 +1201,36 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             raise ValueError("Для этой настройки модели нужен официальный стенд")
         app.state.router = ModelRouter(light=OfflineLight(review_unknown=True), strong=official_model,
                                        timeout=getattr(official_model, "turn_timeout", 9))
-    app.state.metrics = []
+    app.state.metrics = deque(maxlen=1024)
     app.state.stand_transport = httpx.ASGITransport(app=app) if stand is not None else None
+    # История обращений — только при MOTIV_DATABASE_URL (PostgreSQL + Alembic).
+    install_appeals(app)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request, _error):
+        return JSONResponse({"detail": "Проверьте параметры запроса."}, status_code=422)
 
     @app.get("/health")
     async def health():
+        if stand is None:
+            return JSONResponse({"ok": False, "demo": False}, status_code=503)
         result = {"ok": True, "demo": demo}
         if official is not None:
             result["stand"] = "official_read_only" if stand.read_only else "official"
+        if getattr(app.state, "appeals", None) is not None:
+            result["appeals"] = True
+        return result
+
+    diagnostics_token = os.getenv("MOTIV_DIAGNOSTICS_TOKEN", "").strip()
+
+    @app.get("/internal/status", include_in_schema=False)
+    async def diagnostics(authorization: Annotated[str | None, Header()] = None):
+        if not diagnostics_token:
+            raise HTTPException(404, "Не найдено")
+        scheme, _, token = (authorization or "").partition(" ")
+        if scheme.casefold() != "bearer" or not secrets.compare_digest(token.encode(), diagnostics_token.encode()):
+            raise HTTPException(401, "Требуется служебный токен")
+        result = {}
         if official_model is not None:
             result["model"] = official_model.status()
         if trial is not None:
@@ -1178,6 +1256,10 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
     @app.post("/chat")
     async def chat(body: ChatIn, authorization: Annotated[str | None, Header()] = None):
         session = checked_session(authorization)
+        limits = app.state.limits
+        limits.check("chat", 60, 60, session.number)
+        if session.number in limits.active_chat:
+            limits.reject("chat_in_progress")
         revision = session.revision
         start = perf_counter()
         trace = {"intents": [], "outcomes": [], "reason": None, "calls": [], "retries": 0, "reads": []}
@@ -1186,17 +1268,21 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
         async def stream():
-            trace["first_status_ms"] = (perf_counter() - start) * 1000
-            yield encode({"type": "status", "label": "Проверяю запрос…"})
-            try:
-                async with session.lock:
+            if session.number in limits.active_chat:
+                yield encode({"type": "error", "text": "Дождитесь ответа на предыдущий запрос."})
+                return
+            with limits.chat_slot(session.number):
+                trace["first_status_ms"] = (perf_counter() - start) * 1000
+                yield encode({"type": "status", "label": "Проверяю запрос…"})
+                try:
                     if stand.session(authorization) is session and session.revision == revision:
-                        events = await respond(app, session, revision, authorization, body.message.strip(), trace)
+                        with model_subscriber(session.number):
+                            events = await respond(app, session, revision, authorization, body.message.strip(), trace)
                     else:
                         events = []
-            except ProfileUnavailable:
-                trace["outcomes"].append("handoff")
-                events = [message(FALLBACK, [reply("Позвать оператора", "Позовите оператора")])]
+                except ProfileUnavailable:
+                    trace["outcomes"].append("handoff")
+                    events = [message(FALLBACK, [reply("Позвать оператора", "Позовите оператора")])]
             if stand.session(authorization) is not session or session.revision != revision:
                 events = [{"type": "error", "text": "Сессия изменилась. Отправьте запрос заново."}]
             if stand.read_only:
@@ -1205,13 +1291,42 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                         events[index] = message(event["summary"] + " Передача оператору в этом режиме недоступна.")
                     elif "buttons" in event:
                         event["buttons"] = [button for button in event["buttons"] if button["kind"] == "reply"]
+            if any(event["type"] in {"handoff", "error"} for event in events):
+                events = [{key: value for key, value in event.items() if key != "followups"}
+                          for event in events]
+            followups = select_followups(
+                trace.get("executed_tasks", ()), trace["outcomes"], events,
+                kb_topic=trace.get("followup_kb_topic", ""),
+            )
+            if followups:
+                events[-1] = {**events[-1], "followups": followups}
             trace["first_content_ms"] = (perf_counter() - start) * 1000
             for event in events:
+                if event["type"] != "error" and (
+                    stand.session(authorization) is not session or session.revision != revision
+                ):
+                    yield encode({"type": "error", "text": "Сессия изменилась. Отправьте запрос заново."})
+                    break
                 yield encode(event)
             trace["total_ms"] = (perf_counter() - start) * 1000
             trace["decision"] = next((name for name in ("blocked", "handoff", "clarify", "self", "off_topic")
                                       if name in trace["outcomes"]), "clarify")
             app.state.metrics.append(trace)
+            # История обращений — побочная запись, на ответ чата не влияет.
+            try:
+                store = getattr(app.state, "appeals", None)
+                if (store is not None and trace["decision"] != "blocked" and not contains_secret(body.message)
+                        and stand.session(authorization) is session and session.revision == revision):
+                    await run_in_threadpool(
+                        store.record_turn,
+                        msisdn=session.number,
+                        user_text=body.message.strip(),
+                        events=events,
+                        trace=trace,
+                    )
+            except Exception:
+                # Исключение SQL может содержать параметры запроса с личными данными.
+                logging.getLogger("uvicorn.error").error("appeals_record_failed")
             if chat_trace:
                 details = {key: trace[key] for key in ("route", "classified_intents", "intents", "reason",
                            "calls", "reads", "decision") if key in trace}
@@ -1258,6 +1373,7 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
 
 
 def from_env():
+    secret_dir = Path(os.getenv("MOTIV_SECRETS_DIR", "/run/secrets"))
     demo = os.getenv("MOTIV_DEMO") == "1"
     trial = None
     official = None
@@ -1267,14 +1383,14 @@ def from_env():
     if os.getenv("MOTIV_OFFICIAL_READ") == "1" or os.getenv("MOTIV_OFFICIAL_FULL") == "1":
         if demo or use_deepseek or use_gigachat:
             raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
-        official = OfficialStand.from_file("/run/secrets/motiv_stand", knowledge=KnowledgeExtension(),
+        official = OfficialStand.from_file(secret_dir / "motiv_stand", knowledge=KnowledgeExtension(),
                                           read_only=os.getenv("MOTIV_OFFICIAL_FULL") != "1")
         provider = os.getenv("MOTIV_OFFICIAL_MODEL", "off")
         if provider == "gigachat":
-            key = Path("/run/secrets/gigachat_api_key").read_text(encoding="utf-8").strip()
-            official_model = GigaChatTrial(key, "/run/secrets/gigachat_ca")
+            key = (secret_dir / "gigachat_api_key").read_text(encoding="utf-8").strip()
+            official_model = GigaChatTrial(key, secret_dir / "gigachat_ca")
         elif provider == "deepseek":
-            key = Path("/run/secrets/deepseek_api_key").read_text(encoding="utf-8").strip()
+            key = (secret_dir / "deepseek_api_key").read_text(encoding="utf-8").strip()
             official_model = DeepSeekTrial(key)
         elif provider != "off":
             raise ValueError("Неизвестный провайдер официального стенда")
@@ -1283,13 +1399,13 @@ def from_env():
     if use_deepseek:
         if not demo:
             raise ValueError("Для теста DeepSeek нужны синтетические профили")
-        key = Path("/run/secrets/deepseek_api_key").read_text(encoding="utf-8").strip()
+        key = (secret_dir / "deepseek_api_key").read_text(encoding="utf-8").strip()
         trial = DeepSeekTrial(key)
     if use_gigachat:
         if not demo:
             raise ValueError("Для теста GigaChat нужны синтетические профили")
-        key = Path("/run/secrets/gigachat_api_key").read_text(encoding="utf-8").strip()
-        trial = GigaChatTrial(key, "/run/secrets/gigachat_ca")
+        key = (secret_dir / "gigachat_api_key").read_text(encoding="utf-8").strip()
+        trial = GigaChatTrial(key, secret_dir / "gigachat_ca")
     return create_app(demo=demo, model_mode=os.getenv("MOTIV_MODEL_MODE", "cascade"),
                       static_dir=os.getenv("MOTIV_STATIC_DIR"), trial=trial, official=official,
                       official_model=official_model, chat_trace=os.getenv("MOTIV_CHAT_TRACE") == "1")

@@ -1,23 +1,18 @@
 // Клиент стенда Мотива: вход (по образцу S-02), профиль, база знаний, действия с услугами.
-// Адрес и доступ команды задаются при сборке: REACT_APP_STAND_URL, REACT_APP_CLIENT_ID, REACT_APP_CLIENT_SECRET.
-// В локальном Compose стенд часто за /api; в проде — https://hackathon.motivtelecom.ru.
+// В Compose /api обслуживает сервер. Доступ команды к официальному стенду хранится на сервере.
 // Токен абонента можно передать в адресе, как в WebView приложения: ?token=<access_token>
 
 const RAW_URL = process.env.REACT_APP_STAND_URL;
 export const STAND_URL = (RAW_URL === undefined ? 'http://localhost:8080' : RAW_URL).replace(/\/$/, '');
+// Обращения живут на бэкенде агента (/appeals), не на стенде Мотива.
+const AGENT_RAW = (process.env.REACT_APP_AGENT_URL || '').replace(/\/$/, '');
+export const AGENT_BASE = AGENT_RAW.replace(/\/chat$/i, '');
 const CLIENT_ID = process.env.REACT_APP_CLIENT_ID || 'demo';
 const CLIENT_SECRET = process.env.REACT_APP_CLIENT_SECRET || 'demo';
 const KEY = 'motiv_stand_session';
+const STAND_KEY = 'motiv_stand_url';
 const DEMO = process.env.REACT_APP_MOTIV_DEMO === '1';
 export const READ_ONLY = process.env.REACT_APP_MOTIV_READ_ONLY === '1';
-
-// Basic из ASCII client_id:client_secret (как curl -u). Не использовать btoa на произвольном Unicode.
-function basicAuth(id, secret) {
-  const raw = `${id}:${secret}`;
-  let bin = '';
-  for (let i = 0; i < raw.length; i += 1) bin += String.fromCharCode(raw.charCodeAt(i) & 0xff);
-  return `Basic ${btoa(bin)}`;
-}
 
 // Ошибка стенда: { status, code, message } — тексты можно показывать абоненту.
 export class StandError extends Error {
@@ -30,11 +25,38 @@ export class StandError extends Error {
 }
 
 let session = load();
+let sessionIdentity = session ? {} : null;
+let pendingRefresh = null;
+const sessionListeners = new Set();
+
+export const getSessionIdentity = () => sessionIdentity;
+export function subscribeSession(listener) {
+  sessionListeners.add(listener);
+  return () => sessionListeners.delete(listener);
+}
 
 function load() {
   try {
-    const urlToken = new URLSearchParams(window.location.search).get('token');
-    if (urlToken) return { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true };
+    // Очищаем адрес до обращения к хранилищу и любого раннего возврата.
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('token')) {
+      const urlToken = url.searchParams.get('token');
+      url.searchParams.delete('token');
+      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+      try {
+        window.sessionStorage.removeItem(KEY);
+        window.sessionStorage.setItem(STAND_KEY, STAND_URL);
+      } catch (e) { /* хранилище недоступно — токен остаётся в памяти */ }
+      return urlToken ? { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true } : null;
+    }
+    // Сменили стенд (хакатон ↔ локальный агент) — старая сессия недействительна.
+    const savedStand = window.sessionStorage.getItem(STAND_KEY);
+    if (savedStand && savedStand !== STAND_URL) {
+      window.sessionStorage.removeItem(KEY);
+      window.sessionStorage.setItem(STAND_KEY, STAND_URL);
+      return null;
+    }
+    window.sessionStorage.setItem(STAND_KEY, STAND_URL);
     const raw = window.sessionStorage.getItem(KEY);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {
@@ -42,12 +64,17 @@ function load() {
   }
 }
 
-function save(s) {
+function save(s, { refreshed = false } = {}) {
   session = s;
   try {
+    window.sessionStorage.setItem(STAND_KEY, STAND_URL);
     if (s && !s.fromUrl) window.sessionStorage.setItem(KEY, JSON.stringify(s));
     else if (!s) window.sessionStorage.removeItem(KEY);
   } catch (e) { /* хранилище недоступно — живём в памяти */ }
+  if (!refreshed) {
+    sessionIdentity = s ? {} : null;
+    sessionListeners.forEach((listener) => listener());
+  }
 }
 
 function msisdnFromJwt(t) {
@@ -67,8 +94,7 @@ async function tokenRequest(params) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      // READ_ONLY (/api → backend) без Basic; иначе client_id:client_secret (demo или команда)
-      ...(!READ_ONLY ? { Authorization: basicAuth(CLIENT_ID, CLIENT_SECRET) } : {}),
+      ...(DEMO && !READ_ONLY ? { Authorization: 'Basic ' + btoa('demo:demo') } : {}),
     },
     body: new URLSearchParams(params).toString(),
   });
@@ -93,17 +119,46 @@ export function logout() {
   if (new URLSearchParams(window.location.search).get('token')) window.location.search = '';
 }
 
-async function refresh() {
-  if (!session || !session.refresh_token) throw new StandError(401, { message: 'Сессия истекла, войдите заново' });
+function sessionChanged() {
+  return new StandError(401, { message: 'Сессия изменилась' });
+}
+
+async function refresh(identity) {
+  if (identity !== sessionIdentity) throw sessionChanged();
+  if (pendingRefresh?.identity === identity) return pendingRefresh.promise;
+
   const previous = session;
-  const t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: previous.refresh_token });
-  if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
-  save({ ...previous, access_token: t.access_token, refresh_token: t.refresh_token });
+  if (!previous?.refresh_token) {
+    save(null);
+    throw new StandError(401, { message: 'Сессия истекла, войдите заново' });
+  }
+  const task = { identity, promise: null };
+  task.promise = (async () => {
+    try {
+      const t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: previous.refresh_token });
+      if (identity !== sessionIdentity) throw sessionChanged();
+      if (!t.access_token) throw new StandError(502, { message: 'Стенд не вернул токен сессии' });
+      save({ ...previous, access_token: t.access_token, refresh_token: t.refresh_token ?? previous.refresh_token },
+        { refreshed: true });
+    } catch (error) {
+      if (identity !== sessionIdentity) throw sessionChanged();
+      const rejected = (error.status === 400 && error.code === 10110)
+        || ([400, 401].includes(error.status) && error.body?.error === 'invalid_grant')
+        || (error.status === 401 && error.code === 10121);
+      if (rejected) save(null);
+      throw error;
+    } finally {
+      if (pendingRefresh === task) pendingRefresh = null;
+    }
+  })();
+  pendingRefresh = task;
+  return task.promise;
 }
 
 async function call(path, { method = 'GET', body, query, signal } = {}, retried = false) {
   if (!session) throw new StandError(401, { message: 'Нужно войти' });
   const previous = session;
+  const identity = sessionIdentity;
   const qs = query ? '?' + new URLSearchParams(query).toString() : '';
   const r = await fetch(`${STAND_URL}${path}${qs}`, {
     method,
@@ -112,9 +167,10 @@ async function call(path, { method = 'GET', body, query, signal } = {}, retried 
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({}));
-  if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
+  if (sessionIdentity !== identity) throw sessionChanged();
   if (r.status === 401 && data.code === 10121 && method === 'GET' && !retried) {
-    await refresh();
+    if (session === previous) await refresh(identity);
+    if (sessionIdentity !== identity) throw sessionChanged();
     return call(path, { method, body, query, signal }, true);
   }
   if (!r.ok) throw new StandError(r.status, data);
@@ -125,7 +181,7 @@ async function call(path, { method = 'GET', body, query, signal } = {}, retried 
 export const getProfile = () => call('/profile');
 /** GET /kb/search?q=&limit= — opts.signal для отмены при debounce. */
 export const searchKb = (q, limit = 5, opts = {}) =>
-  call('/kb/search', { query: { q, limit }, signal: opts.signal });
+  call('/kb/search', { query: { q, limit: READ_ONLY ? Math.min(limit, 5) : limit }, signal: opts.signal });
 export const checkService = (serviceId, action, proposalId) =>
   call('/services/check', { method: 'POST', body: { service_id: serviceId, action,
     ...(DEMO ? { proposal_id: proposalId } : {}) } });
@@ -137,18 +193,92 @@ export const resetSubscriber = () => call('/reset', { method: 'POST' });
 export const createPaymentLink = (amount) => call('/payment/link', { method: 'POST', body: { amount } });
 export const getPaymentStatus = (id) => call('/payment/status/' + encodeURIComponent(id));
 
+/** Запросы к API агента (история обращений), не к STAND_URL. */
+async function agentCall(path, { method = 'GET' } = {}) {
+  if (!session) throw new StandError(401, { message: 'Нужно войти' });
+  const base = AGENT_BASE;
+  if (!base) {
+    throw new StandError(503, { message: 'Не задан REACT_APP_AGENT_URL — обращения доступны через агента' });
+  }
+  const previous = session;
+  const r = await fetch(`${base}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${previous.access_token}`, Accept: 'application/json' },
+  });
+  const data = await r.json().catch(() => ({}));
+  if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
+  if (!r.ok) throw new StandError(r.status, data.detail ? { message: String(data.detail) } : data);
+  return data;
+}
+
+/** GET /appeals на агенте — список обращений текущего абонента. */
+export const listAppeals = () => agentCall('/appeals');
+/** GET /appeals/:id на агенте. */
+export const getAppeal = (id) => agentCall(`/appeals/${encodeURIComponent(id)}`);
+/** POST /appeals/close — закрыть текущий чат как отдельное обращение. */
+export const closeAppeal = () => agentCall('/appeals/close', { method: 'POST' });
+
+/**
+ * POST /appeals/:id/resume — продолжить обращение (SSE как /chat).
+ * История берётся из Postgres на агенте; клиентский marker в БД не пишется.
+ */
+export async function* resumeAppealChat(appealId, token) {
+  if (!AGENT_BASE) {
+    throw new StandError(503, { message: 'Не задан REACT_APP_AGENT_URL — обращения доступны через агента' });
+  }
+  const r = await fetch(`${AGENT_BASE}/appeals/${encodeURIComponent(appealId)}/resume`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'text/event-stream, application/json',
+    },
+  });
+  if (!r.ok) {
+    const data = await r.json().catch(() => ({}));
+    throw new StandError(r.status, data.detail ? { message: String(data.detail) } : data);
+  }
+  const ctype = r.headers.get('content-type') || '';
+  if (!ctype.includes('text/event-stream') || !r.body) {
+    const data = await r.json();
+    for (const ev of data.events || []) yield ev;
+    return;
+  }
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const parts = buf.split('\n\n');
+    buf = parts.pop();
+    for (const chunk of parts) {
+      const data = chunk.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
+      if (!data || data === '[DONE]') continue;
+      try { yield JSON.parse(data); } catch (e) { /* пропускаем битую строку */ }
+    }
+  }
+}
+
 // Ссылки на оплату открываются с токеном абонента во фрагменте (как «телефон абонента»): приложение добавляет его само,
 // поэтому агенту токен в ссылку вставлять не нужно.
-export function withToken(url) {
+export function withToken(url, payment = false) {
   try {
     const base = new URL(STAND_URL ? STAND_URL + '/' : '/', window.location.origin);
     const u = new URL(url, base);
-    if (u.origin === base.origin && u.pathname.startsWith(base.pathname + 'pay/') && !u.hash) {
-      u.hash = `token=${encodeURIComponent(getToken() || '')}`;
+    if (!payment && u.origin === 'https://motivtelecom.ru' && !u.username && !u.password && !u.search && !u.hash) {
+      return u.toString();
     }
-    return u.toString();
+    if (u.origin !== base.origin || u.username || u.password || u.search || u.hash) return null;
+    const path = u.pathname.slice(base.pathname.length);
+    if (!u.pathname.startsWith(base.pathname)) return null;
+    if (payment && /^pay\/[A-Za-z0-9_-]+$/.test(path) && getToken()) {
+      u.hash = `token=${encodeURIComponent(getToken())}`;
+      return u.toString();
+    }
+    return !payment && ['guide/allowlist', 'guide/cooldown'].includes(path) ? u.toString() : null;
   } catch (e) {
-    return url;
+    return null;
   }
 }
 

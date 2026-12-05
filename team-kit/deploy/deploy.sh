@@ -41,9 +41,21 @@ chmod +x "$APP/deploy/deploy.sh" "$APP/deploy/cron-deploy.sh" 2>/dev/null || tru
 cd "$APP"
 docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
 
-curl -fsS --retry 12 --retry-delay 2 --retry-all-errors \
-  http://127.0.0.1:3011/api/health | grep -q '"stand":"official_read_only"'
-echo "Official API ready on port 3011"
+# Postgres + миграции + агент (healthcheck ждёт uvicorn после alembic).
+docker compose -f docker-compose.prod.yml exec -T db \
+  pg_isready -U motiv -d motiv >/dev/null
+
+health=$(curl -fsS --retry 24 --retry-delay 2 --retry-all-errors \
+  http://127.0.0.1:3011/api/health)
+echo "$health" | grep -Eq '"stand"[[:space:]]*:[[:space:]]*"official_read_only"'
+echo "$health" | grep -Eq '"appeals"[[:space:]]*:[[:space:]]*true'
+# Маршрут истории есть (без сессии → 401, не 404).
+appeals_code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3011/api/appeals || true)
+if [[ "$appeals_code" != "401" ]]; then
+  echo "Ожидали /api/appeals → 401, получили $appeals_code" >&2
+  exit 1
+fi
+echo "Official API ready on port 3011 (db + appeals ok)"
 
 if [[ "${PROBE_GIGACHAT:-0}" == 1 ]]; then
   docker compose -f docker-compose.prod.yml exec -T agent python - <<'PY'

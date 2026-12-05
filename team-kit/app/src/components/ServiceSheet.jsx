@@ -105,8 +105,12 @@ export default function ServiceSheet({ button, onDone, onClose }) {
           <>
             <div className="sheet-tt">Введите код из SMS</div>
             <div className="sheet-note">
-              Код отправлен на ваш номер. На стенде SMS приходят в{' '}
-              <a href={phoneUrl()} target="_blank" rel="noopener noreferrer">телефон абонента</a>.
+              Код отправлен на ваш номер.
+              {process.env.REACT_APP_MOTIV_DEMO === '1' && (
+                <> На стенде SMS приходят в{' '}
+                  <a href={phoneUrl()} target="_blank" rel="noopener noreferrer">телефон абонента</a>.
+                </>
+              )}
             </div>
             <input className="code-input" value={code} autoFocus inputMode="numeric" maxLength={6}
               placeholder="••••••" onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
