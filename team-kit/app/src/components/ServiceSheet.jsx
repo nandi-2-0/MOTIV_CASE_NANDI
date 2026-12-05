@@ -1,129 +1,143 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { getProfile, getToken, checkService, confirmService, phoneUrl } from '../stand';
+import React, { useEffect, useState } from 'react';
+import { getProfile, checkService, confirmService, phoneUrl } from '../stand';
+import ActionFeedback, { rejected } from './ActionFeedback';
+import useActionScope from './useActionScope';
 
-// Подтверждение действия с услугой: цена и условия → нажатие абонента → SMS-код → готово.
-// Это единственное место, где приложение меняет услуги на стенде. Агент сюда не ходит:
-// он только присылает кнопку { kind: 'service', service_id, action }.
-export default function ServiceSheet({ button, onDone, onClose }) {
-  const [step, setStep] = useState('loading'); // loading | confirm | sending | code | confirming
+const serviceFor = (profile, id) => profile.available_services?.find((item) => Number(item.id) === Number(id));
+
+export default function ServiceSheet({ button, onDone, onClose, onConfirmed }) {
+  const [step, setStep] = useState('loading');
   const [item, setItem] = useState(null);
-  const [action, setAction] = useState(button.action);
   const [query, setQuery] = useState(null);
   const [code, setCode] = useState('');
-  const [error, setError] = useState('');
-  const token = useRef(getToken());
-  const pending = useRef(false);
+  const [feedback, setFeedback] = useState(null);
+  const scope = useActionScope();
+  const serviceId = button.service_id;
 
   useEffect(() => {
-    getProfile()
-      .then((p) => {
-        const it = (p.available_services || []).find((s) => s.id === Number(button.service_id));
-        if (!it) {
-          setError('Эта услуга не подключается и не отключается самостоятельно.');
-        } else {
-          setItem(it);
-          if (button.action === 'auto') setAction(it.is_active ? 'deactivate' : 'activate');
-        }
-        setStep('confirm');
-      })
-      .catch((e) => { setError(e.message); setStep('confirm'); });
-  }, [button]);
+    let active = true;
+    getProfile().then((profile) => {
+      if (!active || !scope.current()) return;
+      const service = serviceFor(profile, serviceId);
+      setItem(service);
+      setStep(service ? 'review' : 'finished');
+      if (!service) setFeedback({ state: 'error', text: 'Услуга недоступна для самостоятельного изменения.' });
+    }).catch((error) => {
+      if (!active || !scope.current()) return;
+      setStep('finished');
+      setFeedback({ state: 'error', text: error.message });
+    });
+    return () => { active = false; };
+  }, [scope, serviceId]);
 
+  const action = button.action === 'auto' ? (item?.is_active ? 'deactivate' : 'activate') : button.action;
   const verb = action === 'deactivate' ? 'Отключить' : 'Подключить';
+  const show = (state, text) => setFeedback({ state, text });
+  const busy = feedback?.state === 'pending';
+  const close = () => {
+    if (!scope.current()) return;
+    const complete = feedback?.state === 'success';
+    const result = step === 'finished' && feedback ? feedback
+      : step === 'confirming'
+        ? { state: 'uncertain', text: 'Окно закрыто во время подтверждения. Проверьте состояние услуги.' }
+        : { state: 'cancelled', text: 'Изменение услуги не было подтверждено.' };
+    scope.close();
+    if (complete) onDone?.(result);
+    else onClose?.(result);
+  };
 
   const send = async () => {
-    if (pending.current || token.current !== getToken()) return;
-    pending.current = true;
-    setError('');
-    setStep('sending');
+    if (!item || step !== 'review' || !scope.begin()) return;
+    show('pending', 'Запрашиваем код из SMS…');
     try {
-      const r = await checkService(item.id, action, button.proposal_id);
-      setQuery(r);
+      const result = await checkService(item.id, action, button.proposal_id);
+      if (!scope.current()) return;
+      if (typeof result.query_id !== 'string' || !result.query_id) {
+        setStep('finished');
+        show('uncertain', 'Стенд не подтвердил отправку кода. Запрос не будет повторён автоматически.');
+        return;
+      }
+      setQuery(result.query_id);
       setCode('');
       setStep('code');
-    } catch (e) {
-      const extra = e.body && e.body.required_rub ? ` Нужно ${e.body.required_rub} ₽, на балансе ${e.body.balance_rub} ₽.` : '';
-      setError(e.message + extra);
-      setStep('confirm');
-    } finally {
-      pending.current = false;
-    }
+      setFeedback(null);
+    } catch (error) {
+      if (!scope.current()) return;
+      const extra = error.body?.required_rub ? ` Нужно ${error.body.required_rub} ₽, на балансе ${error.body.balance_rub} ₽.` : '';
+      if (rejected(error)) show('error', error.message + extra);
+      else {
+        setStep('finished');
+        show('uncertain', 'Не удалось подтвердить отправку кода. Запрос не будет повторён автоматически.');
+      }
+    } finally { scope.end(); }
   };
 
   const confirm = async () => {
-    if (pending.current || step !== 'code' || code.length !== 6 || token.current !== getToken()) return;
-    pending.current = true;
-    setError('');
+    if (step !== 'code' || code.length !== 6 || !scope.begin()) return;
     setStep('confirming');
+    show('pending', 'Подтверждаем изменение услуги…');
+    let accepted = false;
     try {
-      const r = await confirmService(query.query_id, code.trim());
-      if (token.current !== getToken()) return;
-      onDone(r, action);
-    } catch (e) {
-      setError(e.message);
-      if (e.code === 10213) {
+      const result = await confirmService(query, code);
+      if (!scope.current()) return;
+      if (result.ok === true) {
+        accepted = true;
+        const profile = await getProfile();
+        if (!scope.current()) return;
+        const service = serviceFor(profile, item.id);
+        if (service?.is_active === (action === 'activate')) {
+          show('success', result.message || 'Изменение услуги подтверждено по профилю.');
+          onConfirmed?.();
+        } else show('uncertain', 'Состояние услуги в профиле ещё не подтвердилось. Проверьте его позже.');
+      } else show('uncertain', 'Стенд не подтвердил изменение услуги. Проверьте состояние услуги перед новой попыткой.');
+      setStep('finished');
+    } catch (error) {
+      if (!scope.current()) return;
+      if (!accepted && error.code === 10213) {
+        setCode('');
         setStep('code');
+        show('error', error.message);
       } else {
-        setError('Проверьте состояние услуги и при необходимости запросите её в чате заново.');
-        onDone(null);
+        setStep('finished');
+        show(!accepted && rejected(error) ? 'error' : 'uncertain',
+          `${error.message || 'Стенд не ответил.'} Проверьте состояние услуги перед новой попыткой.`);
       }
-    } finally {
-      pending.current = false;
-    }
+    } finally { scope.end(); }
   };
 
-  const price = item && (item.price_rub ? `${item.price_rub} ₽, ${item.period}` : 'бесплатно');
-
+  const price = item?.price_rub ? `${item.price_rub} ₽, ${item.period}` : 'бесплатно';
+  const codeStep = step === 'code' || step === 'confirming';
   return (
-    <div className="sheet-backdrop" onClick={onClose}>
-      <div className="sheet" onClick={(e) => e.stopPropagation()}>
-        {step === 'loading' && <div className="typing"><span /><span /><span /></div>}
-
-        {(step === 'confirm' || step === 'sending') && (
+    <div className="sheet-backdrop" onClick={close}>
+      <div className="sheet" role="dialog" aria-modal="true" aria-label="Изменение услуги" onClick={(e) => e.stopPropagation()}>
+        <div className="sheet-tt">{codeStep ? 'Введите код из SMS' : item ? `${verb} «${item.name}»` : 'Действие с услугой'}</div>
+        {step === 'loading' && <ActionFeedback state="pending">Проверяем условия услуги…</ActionFeedback>}
+        {step === 'review' && (
           <>
-            <div className="sheet-tt">{item ? `${verb} «${item.name}»?` : 'Действие с услугой'}</div>
-            {item && (
-              <>
-                <div className="sheet-kv"><span>Стоимость</span><b>{action === 'deactivate' ? 'бесплатно' : price}</b></div>
-                <div className="sheet-note">{item.conditions}</div>
-                <div className="sheet-note">Мы отправим SMS с кодом подтверждения на ваш номер.</div>
-              </>
-            )}
-            {error && <div className="form-err">{error}</div>}
-            <div className="sheet-btns">
-              {item && (
-                <button className="btn-fill" disabled={step === 'sending'} onClick={send}>
-                  {step === 'sending' ? 'Отправляем код…' : verb}
-                </button>
-              )}
-              <button className="btn-ghost" onClick={onClose}>Отмена</button>
-            </div>
+            <div className="sheet-kv"><span>Стоимость</span><b>{action === 'deactivate' ? 'бесплатно' : price}</b></div>
+            <div className="sheet-note">{item.conditions}</div>
+            <div className="sheet-note">После нажатия придёт SMS с кодом подтверждения.</div>
           </>
         )}
-
-        {(step === 'code' || step === 'confirming') && (
+        {codeStep && (
           <>
-            <div className="sheet-tt">Введите код из SMS</div>
             <div className="sheet-note">
               Код отправлен на ваш номер.
               {process.env.REACT_APP_MOTIV_DEMO === '1' && (
-                <> На стенде SMS приходят в{' '}
-                  <a href={phoneUrl()} target="_blank" rel="noopener noreferrer">телефон абонента</a>.
-                </>
+                <> На стенде SMS приходит в{' '}<a href={phoneUrl()} target="_blank" rel="noopener noreferrer">телефон абонента</a>.</>
               )}
             </div>
-            <input className="code-input" value={code} autoFocus inputMode="numeric" maxLength={6}
-              placeholder="••••••" onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
-              onKeyDown={(e) => e.key === 'Enter' && code.length === 6 && confirm()} />
-            {error && <div className="form-err">{error}</div>}
-            <div className="sheet-btns">
-              <button className="btn-fill" disabled={code.length !== 6 || step === 'confirming'} onClick={confirm}>
-                {step === 'confirming' ? 'Проверяем…' : 'Подтвердить'}
-              </button>
-              <button className="btn-ghost" onClick={onClose}>Отмена</button>
-            </div>
+            <input className="code-input" value={code} autoFocus inputMode="numeric" maxLength={6} disabled={busy}
+              aria-label="Код из SMS" placeholder="••••••" onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !e.repeat) confirm(); }} />
           </>
         )}
+        <ActionFeedback state={feedback?.state}>{feedback?.text}</ActionFeedback>
+        <div className="sheet-btns">
+          {step === 'review' && <button className="btn-fill" disabled={busy} onClick={send}>{verb}</button>}
+          {codeStep && <button className="btn-fill" disabled={code.length !== 6 || busy} onClick={confirm}>Подтвердить</button>}
+          <button className="btn-ghost" onClick={close}>{feedback?.state === 'success' ? 'Готово' : step === 'finished' || step === 'confirming' ? 'Закрыть' : 'Отмена'}</button>
+        </div>
       </div>
     </div>
   );
