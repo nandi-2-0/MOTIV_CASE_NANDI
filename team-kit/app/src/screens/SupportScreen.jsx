@@ -14,6 +14,7 @@ import {
   FiChevronRight,
 } from 'react-icons/fi';
 import { searchKb } from '../stand';
+import { OFFICE_COUNT } from '../offices';
 
 const SOON_DAYS = 3;
 const ACCENT = '#f37021';
@@ -176,7 +177,7 @@ function ArticleSheet({ article, onClose, onAskAgent }) {
   );
 }
 
-export default function SupportScreen({ profile, onOpenChat, onOpenAppeals, onTopUp, onSuggestChat }) {
+export default function SupportScreen({ profile, onOpenChat, onOpenAppeals, onOpenOffices, onTopUp, onSuggestChat }) {
   const shortfall = shortfallInfo(profile);
   const services = (profile?.billing?.services?.service || []).filter((s) => !s.is_blocked);
   const servicesCount = services.length;
@@ -540,13 +541,25 @@ export default function SupportScreen({ profile, onOpenChat, onOpenAppeals, onTo
             </div>
           </div>
 
-          <div className="row">
+          <div
+            className="row"
+            style={{ cursor: 'pointer' }}
+            role="button"
+            tabIndex={0}
+            onClick={() => onOpenOffices?.()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onOpenOffices?.();
+              }
+            }}
+          >
             <div className="row-ic">
               <FiMap {...iconProps} />
             </div>
             <div>
               <div className="row-tt">Офисы на карте</div>
-              <div className="row-sub">Для самых важных операций</div>
+              <div className="row-sub">{OFFICE_COUNT} офисов: адрес, график и маршрут</div>
             </div>
           </div>
 
