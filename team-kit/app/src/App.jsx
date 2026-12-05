@@ -19,6 +19,7 @@ export default function App() {
   const [screen, setScreen] = useState('home');
   const [prev, setPrev] = useState('home');
   const [seed, setSeed] = useState(null);
+  const [resumeAppeal, setResumeAppeal] = useState(null);
   const [appealId, setAppealId] = useState(null);
   const [profile, setProfile] = useState(null);
   const [profileError, setProfileError] = useState('');
@@ -55,6 +56,7 @@ export default function App() {
     if (!sessionIdentity) {
       setMenu(false);
       setSeed(null);
+      setResumeAppeal(null);
       setAppealId(null);
       setTopUp(false);
       setScreen('home');
@@ -83,9 +85,24 @@ export default function App() {
     return () => { document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', onVisible); };
   }, [authed, loadProfile]);
 
-  const goChat = (text = null, from = 'home') => { setSeed(text); setPrev(from); setScreen('chat'); };
+  const goChat = (text = null, from = 'home') => {
+    setResumeAppeal(null);
+    setSeed(text);
+    setPrev(from);
+    setScreen('chat');
+  };
   const goAppeals = () => { setAppealId(null); setPrev('support'); setScreen('appeals'); };
   const goAppeal = (id) => { setAppealId(id); setPrev('appeals'); setScreen('appeal'); };
+  const goResumeChat = (appeal) => {
+    setSeed(null);
+    setResumeAppeal(appeal);
+    setAppealId(null);
+    // Назад из продолженного чата — в список «Мои обращения», не в карточку.
+    setPrev('appeals');
+    setScreen('chat');
+  };
+  const consumeResume = useCallback(() => setResumeAppeal(null), []);
+  const consumeSeed = useCallback(() => setSeed(null), []);
   useEffect(() => {
     if (screen !== 'chat' && screen !== 'appeals' && screen !== 'appeal') return undefined;
     window.history.pushState({ screen }, '');
@@ -139,11 +156,18 @@ export default function App() {
             <AppealDetail
               appealId={appealId}
               onBack={() => { setAppealId(null); setScreen('appeals'); }}
+              onContinueChat={goResumeChat}
             />
           )}
           {authed && screen === 'chat' && (
-            <ChatScreen seed={seed} onConsumeSeed={() => setSeed(null)} onBack={() => setScreen(prev)}
-              onProfileChanged={loadProfile} />
+            <ChatScreen
+              seed={seed}
+              onConsumeSeed={consumeSeed}
+              resumeAppeal={resumeAppeal}
+              onConsumeResume={consumeResume}
+              onBack={() => setScreen(prev)}
+              onProfileChanged={loadProfile}
+            />
           )}
           {authed && topUp && <TopUpSheet onClose={() => setTopUp(false)} onDone={() => { setTopUp(false); loadProfile(); }} />}
           {authed && menu && <AccountMenu onClose={() => setMenu(false)} onChanged={loadProfile} onLogout={() => setMenu(false)} />}
