@@ -1,23 +1,38 @@
-# Прод: app + agent только на localhost, снаружи — host nginx (dynastyrtf.ru).
 services:
   app:
     build:
       context: ./app
       args:
-        REACT_APP_STAND_URL: ${STAND_URL}
-        REACT_APP_CLIENT_ID: ${CLIENT_ID}
-        REACT_APP_CLIENT_SECRET: ${CLIENT_SECRET}
-        # Тот же origin, что и сайт — nginx проксирует /chat → agent
-        REACT_APP_AGENT_URL: ${AGENT_PUBLIC_URL:-/chat}
+        MOTIV_READ_ONLY: "1"
     ports: ["127.0.0.1:3011:80"]
+    depends_on:
+      - agent
     restart: unless-stopped
 
   agent:
-    build: ./agent-example
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
     environment:
-      STAND_URL: ${STAND_URL}
-      LLM_BASE_URL: ${LLM_BASE_URL:-}
-      LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-}
-    ports: ["127.0.0.1:8011:8000"]
+      MOTIV_DEMO: "0"
+      MOTIV_OFFICIAL_READ: "1"
+      MOTIV_OFFICIAL_MODEL: ${MOTIV_OFFICIAL_MODEL:-deepseek}
+    secrets:
+      - motiv_stand
+      - gigachat_api_key
+      - gigachat_ca
+      - gigachat_https_proxy
+      - deepseek_api_key
     restart: unless-stopped
+
+secrets:
+  motiv_stand:
+    file: ./.secrets/motiv_stand.env
+  gigachat_api_key:
+    file: ./.secrets/gigachat_api_key
+  gigachat_ca:
+    file: ./.secrets/gigachat_ca.pem
+  gigachat_https_proxy:
+    file: ./.secrets/gigachat_https_proxy
+  deepseek_api_key:
+    file: ./.secrets/deepseek_api_key

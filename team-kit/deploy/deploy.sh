@@ -2,7 +2,8 @@
 # Деплой на сервере: репозиторий в /opt/motiv, compose в team-kit/
 set -euo pipefail
 
-REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPT_DIR="$(dirname "${BASH_SOURCE[0]:-./deploy.sh}")"
+REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 APP="$REPO/team-kit"
 REF="${DEPLOY_REF:-main}"
 LOCK=/var/lock/motiv-deploy.lock
@@ -17,18 +18,10 @@ fi
 # После захвата lock — безопасный stale lock от упавшего git
 rm -f "$REPO/.git/index.lock"
 
-if [[ ! -f "$APP/.env" ]]; then
-  echo "Нет $APP/.env — скопируйте .env.example и заполните." >&2
+if [[ ! -s "$APP/.secrets/motiv_stand.env" ]]; then
+  echo "На сервере отсутствует секрет API Мотива." >&2
   exit 1
 fi
-
-if ! grep -q '^AGENT_PUBLIC_URL=' "$APP/.env"; then
-  echo 'AGENT_PUBLIC_URL=/chat' >> "$APP/.env"
-else
-  sed -i 's|^AGENT_PUBLIC_URL=.*|AGENT_PUBLIC_URL=/chat|' "$APP/.env"
-fi
-
-cp -a "$APP/.env" /tmp/motiv.env.bak
 
 cd "$REPO"
 git fetch --prune origin
@@ -43,12 +36,39 @@ fi
 git checkout "$REF"
 git reset --hard "origin/$REF"
 
-cp -a /tmp/motiv.env.bak "$APP/.env"
 chmod +x "$APP/deploy/deploy.sh" "$APP/deploy/cron-deploy.sh" 2>/dev/null || true
 
 cd "$APP"
-docker compose -f docker-compose.prod.yml --env-file .env up -d --build --remove-orphans
+docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
 
-echo "OK: app http://127.0.0.1:3011  agent http://127.0.0.1:8011"
-curl -fsS -o /dev/null -w "app:%{http_code}\n" http://127.0.0.1:3011/ || true
-curl -fsS -o /dev/null -w "agent:%{http_code}\n" http://127.0.0.1:8011/health || true
+curl -fsS --retry 12 --retry-delay 2 --retry-all-errors \
+  http://127.0.0.1:3011/api/health | grep -q '"stand":"official_read_only"'
+echo "Official API ready on port 3011"
+
+if [[ "${PROBE_GIGACHAT:-0}" == 1 ]]; then
+  docker compose -f docker-compose.prod.yml exec -T agent python - <<'PY'
+import asyncio
+from pathlib import Path
+
+import httpx
+
+from backend.gigachat import GigaChatTrial
+
+
+async def probe():
+    key = Path("/run/secrets/gigachat_api_key").read_text().strip()
+    model = GigaChatTrial(key, "/run/secrets/gigachat_ca")
+    async with httpx.AsyncClient(verify=model.ssl_context, timeout=8, trust_env=False, proxy=model.proxy) as client:
+        try:
+            await model.authorize(client)
+        except httpx.HTTPStatusError as exc:
+            print(f"GigaChat OAuth: HTTP {exc.response.status_code}")
+        except httpx.RequestError as exc:
+            print(f"GigaChat OAuth: {type(exc).__name__}")
+        else:
+            print("GigaChat OAuth: success")
+
+
+asyncio.run(probe())
+PY
+fi

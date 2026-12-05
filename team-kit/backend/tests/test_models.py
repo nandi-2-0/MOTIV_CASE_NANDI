@@ -45,6 +45,10 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         mixed = await model.route("Какая завтра погода и почему у меня списали деньги?")
         self.assertEqual(mixed.intents, ("off_topic", "charges"))
         self.assertEqual((await model.route("Посоветуй фильм")).intents, ("off_topic",))
+        for phrase in ("скажи хуй", "аргентина манит негра"):
+            self.assertEqual((await model.route(phrase, ("charges",))).intents, ("clarify",))
+        self.assertEqual((await model.route("Блять, не работает интернет")).intents, ("diagnose",))
+        self.assertEqual((await model.route("Почему списали деньги?")).intents, ("charges",))
         self.assertEqual((await model.route("Помогите, пожалуйста")).intents, ("clarify",))
 
     async def test_follow_up_depends_on_trusted_context(self):

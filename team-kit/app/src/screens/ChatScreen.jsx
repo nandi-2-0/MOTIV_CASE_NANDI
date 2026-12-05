@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import useDictation from '../useDictation';
 import { runAgent } from '../agent';
 import { getToken, handoff, withToken } from '../stand';
 import { IconBack, IconBot, IconSend, IconCopy, IconCheck } from '../icons';
@@ -40,7 +41,8 @@ const asHistoryText = (m) => m.text
 function resizeDraft(el) {
   if (!el) return;
   el.style.height = 'auto';
-  el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+  const borderHeight = el.offsetHeight - el.clientHeight;
+  el.style.height = `${Math.min(el.scrollHeight + borderHeight, 120)}px`;
 }
 
 export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChanged }) {
@@ -56,12 +58,18 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
   messagesRef.current = messages;
   const draftRef = useRef(draftMessage);
   draftRef.current = draftMessage;
-  const endRef = useRef(null);
+  const chatBodyRef = useRef(null);
   const inputRef = useRef(null);
   const seeded = useRef(false);
+  const { supported, listening, voiceError, stopVoice, toggleVoice } = useDictation((transcript) => {
+    setDraftMessage((draft) => [draft.trimEnd(), transcript].filter(Boolean).join(' '));
+  });
 
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, waiting]);
-  useEffect(() => { resizeDraft(inputRef.current); }, [draftMessage]);
+  useLayoutEffect(() => { resizeDraft(inputRef.current); }, [draftMessage]);
+  useLayoutEffect(() => {
+    const body = chatBodyRef.current;
+    body.scrollTop = body.scrollHeight;
+  }, [messages, waiting]);
 
   const push = (m) => setMessages((prev) => [...prev, { id: nid(), time: now(), ...m }]);
   const patch = (id, fn) => setMessages((prev) => prev.map((m) => (m.id === id ? fn(m) : m)));
@@ -190,7 +198,12 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
     setTimeout(() => setCopiedId(null), 1500);
   };
 
-  const clear = () => { setMessages([]); setPersona('assistant'); setDraftMessage(''); };
+  const clear = () => {
+    stopVoice();
+    setMessages([]);
+    setPersona('assistant');
+    setDraftMessage('');
+  };
 
   return (
     <>
@@ -206,7 +219,7 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
         {messages.length > 0 && <button className="conv-clear" onClick={clear}>Очистить</button>}
       </div>
 
-      <div className="screen-body chat-body">
+      <div className="screen-body chat-body" ref={chatBodyRef}>
         {messages.length === 0 && !waiting && (
           <div className="chat-empty">
             <div className="chat-empty-ic"><IconBot /></div>
@@ -276,9 +289,9 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
         })}
 
         {waiting && <div className="typing"><span /><span /><span /></div>}
-        <div ref={endRef} />
       </div>
 
+      {voiceError && <p className="voice-error" role="status">{voiceError}</p>}
       <div className="inputbar">
         <textarea
           ref={inputRef}
@@ -288,13 +301,22 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
-              sendMessage();
+              if (!listening) sendMessage();
             }
           }}
           placeholder="Задайте свой вопрос"
           aria-label="Текст сообщения"
         />
-        <button className="send-btn" disabled={!draftMessage.trim() || busy} onClick={() => sendMessage()} aria-label="Отправить">
+        {supported && (
+          <button type="button" className="voice-btn" onClick={toggleVoice} disabled={busy}
+            aria-pressed={listening} aria-label={listening ? 'Остановить запись' : 'Голосовой ввод'}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+              <rect x="9" y="2" width="6" height="13" rx="3" />
+              <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8" />
+            </svg>
+          </button>
+        )}
+        <button className="send-btn" disabled={!draftMessage.trim() || busy || listening} onClick={() => sendMessage()} aria-label="Отправить">
           <IconSend />
         </button>
       </div>

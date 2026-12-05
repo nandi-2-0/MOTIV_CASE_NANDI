@@ -73,21 +73,33 @@ class HandoffIn(BaseModel):
     intent: str | None = None
 
 
-class DemoStand:
+class Sessions:
+    read_only = False
+
     def __init__(self):
-        self.seed = fixture_profiles(local_date())
-        self.profiles = deepcopy(self.seed)
         self.tokens = {}
-        self.refresh = {}
-        self.journal = []
-        self.payments = {}
-        self.topped = {}
-        self.tickets = {}
 
     def session(self, authorization):
         scheme, _, token = (authorization or "").partition(" ")
         session = self.tokens.get(token) if scheme.casefold() == "bearer" else None
         return session if session and session.expires > monotonic() else None
+
+    def revoke(self, session):
+        self.tokens = {key: value for key, value in self.tokens.items() if value is not session}
+        session.expires = 0
+        session.revision += 1
+
+
+class DemoStand(Sessions):
+    def __init__(self):
+        super().__init__()
+        self.seed = fixture_profiles(local_date())
+        self.profiles = deepcopy(self.seed)
+        self.refresh = {}
+        self.journal = []
+        self.payments = {}
+        self.topped = {}
+        self.tickets = {}
 
     def log(self, method, path, session=None):
         self.journal.append({"method": method, "path": path})
@@ -172,10 +184,8 @@ def install(app: FastAPI, stand: DemoStand):
     @app.post("/session/logout")
     async def logout(req: Request):
         if session := auth(req):
-            stand.tokens = {key: value for key, value in stand.tokens.items() if value is not session}
+            stand.revoke(session)
             stand.refresh = {key: value for key, value in stand.refresh.items() if value[1] is not session}
-            session.expires = 0
-            session.revision += 1
         return {"ok": True}
 
     @app.get("/profile")

@@ -1,4 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
+import useDictation from '../useDictation';
+import { searchKb } from '../stand';
 import {
   FiSearch,
   FiMic,
@@ -83,6 +85,37 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
   const shortfall = shortfallInfo(profile);
   const services = (profile?.billing?.services?.service || []).filter((s) => !s.is_blocked);
   const servicesCount = services.length;
+  const [query, setQuery] = useState('');
+  const [articles, setArticles] = useState(null);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const runSearch = async (text) => {
+    if (!text || searching) return;
+    setSearching(true);
+    setSearchError('');
+    setArticles(null);
+    try {
+      const { results = [], supplement } = await searchKb(text);
+      setArticles([...(Array.isArray(results) ? results : []), ...(supplement ? [supplement] : [])]);
+    } catch (error) {
+      setSearchError(error.status === 401
+        ? 'Сессия истекла. Войдите заново, чтобы искать по базе знаний.'
+        : 'Поиск временно недоступен. Попробуйте ещё раз.');
+    } finally {
+      setSearching(false);
+    }
+  };
+  const { listening, voiceError, toggleVoice, stopVoice } = useDictation((transcript) => {
+    const text = [query.trim(), transcript].filter(Boolean).join(' ').slice(0, 250);
+    setQuery(text);
+    runSearch(text);
+  });
+
+  const submitSearch = (event) => {
+    event.preventDefault();
+    stopVoice();
+    runSearch(query.trim());
+  };
 
   return (
     <div className="screen-body">
@@ -90,32 +123,60 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
         <div className="topbar-title">Поддержка</div>
       </div>
 
-      <div className="sup-search" aria-disabled="true">
-        <FiSearch
+      <form className="sup-search" onSubmit={submitSearch}>
+        <button type="submit" className="sup-search-mic" aria-label="Искать"
+          disabled={!query.trim() || searching}>
+          <FiSearch
           className="sup-search-ic"
           size={20}
           color="#9a9a9a"
           strokeWidth={1.8}
           style={{ flexShrink: 0 }}
           aria-hidden="true"
-        />
+          />
+        </button>
         <input
           className="sup-search-input"
           type="search"
+          enterKeyHint="search"
+          maxLength={250}
           placeholder="Поиск по вопросам, тарифам и услугам..."
-          readOnly
-          tabIndex={-1}
-          aria-label="Поиск (скоро)"
+          value={query}
+          disabled={searching}
+          onChange={(event) => { stopVoice(); setQuery(event.target.value); setArticles(null); setSearchError(''); }}
+          aria-label="Поиск по поддержке"
         />
         <button
           type="button"
           className="sup-search-mic"
-          aria-label="Голосовой поиск (скоро)"
-          disabled
+          aria-label={listening ? 'Остановить запись' : 'Голосовой поиск'}
+          aria-pressed={listening}
+          onClick={toggleVoice}
+          disabled={searching}
         >
           <FiMic size={20} strokeWidth={1.8} style={{ flexShrink: 0 }} aria-hidden="true" />
         </button>
-      </div>
+      </form>
+
+      {(searching || listening || searchError || voiceError) && (
+        <p className="voice-error" role="status">
+          {searching ? 'Ищем в базе знаний…' : searchError || voiceError || 'Слушаю…'}
+        </p>
+      )}
+      {articles && <section className="sup-search-results" aria-label="Результаты поиска">
+        {articles.length === 0 && <p>По этому запросу ничего не найдено.</p>}
+        {articles.map((article, index) => (
+          <details key={index}>
+            <summary>{article.title || 'Статья базы знаний'}</summary>
+            {article.text && <p>{article.text}</p>}
+            {article.source === 'website' && article.url?.startsWith('https://motivtelecom.ru/') &&
+              <a href={article.url} target="_blank" rel="noreferrer">Читать на сайте Мотива</a>}
+          </details>
+        ))}
+        <button type="button" className="chip quick" onClick={() => onSuggestChat?.(query.trim())}>
+          Спросить ассистента
+        </button>
+      </section>}
 
       <div className="sup-suggest">
         <div className="sup-suggest-tt">Возможно, вы ищете:</div>
@@ -138,7 +199,7 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
                   Не хватает {money(shortfall.need)} ₽ до списания по тарифу
                 </div>
                 <div className="sup-chip-foot">
-                  <button
+                  {onTopUp && <button
                     type="button"
                     className="sup-chip-btn"
                     onClick={(e) => {
@@ -147,7 +208,7 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
                     }}
                   >
                     Пополнить
-                  </button>
+                  </button>}
                   <svg
                     className="sup-chip-wallet"
                     width="36"

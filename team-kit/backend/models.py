@@ -346,8 +346,14 @@ def _classify(message: str, previous: tuple[str, ...], *, broad: bool) -> dict:
 
 
 class OfflineLight:
+    def __init__(self, *, review_unknown=False):
+        self.review_unknown = review_unknown
+
     async def classify(self, message: str, previous: tuple[str, ...]) -> object:
-        return _classify(message, previous, broad=False)
+        route = _classify(message, previous, broad=False)
+        if self.review_unknown and route["intents"] == ["clarify"]:
+            route["needs_review"] = True
+        return route
 
 
 class OfflineStrong:
