@@ -17,7 +17,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .billing import IncompleteBilling, diagnose, parse_profile, rub
 from .demo import DemoStand, install, local_date
@@ -32,6 +32,12 @@ from .security import BoundedBody, RequestLimits
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     history: list[dict] = Field(default_factory=list, max_length=16)
+
+    @field_validator("message")
+    @classmethod
+    def valid_unicode(cls, value):
+        value.encode("utf-8")
+        return value
 
 
 class ProfileUnavailable(Exception):
@@ -124,7 +130,7 @@ def service_button(stand, session, profile, service_id, action):
     if action == "activate" and service.price is not None:
         label += f" · {rub(service.price)}"
     return {"kind": "service", "label": label, "service_id": service.id, "action": action,
-            "proposal_id": stand.proposal(session, service.id, action, service.price)}
+            "proposal_id": stand.proposal(session, service, action)}
 
 
 def topup(amount):
@@ -291,7 +297,7 @@ def related_knowledge(article):
 async def respond(app, session, revision, authorization, text, trace):
     stand = app.state.stand
     router = app.state.router
-    if protected(text, session.number) or stand.contains_credential(text):
+    if protected(text, session.number) or stand.contains_credential(text, session):
         trace["outcomes"].append("blocked")
         app.state.limits.events.append({"operation": "chat", "result": "blocked"})
         return [message("Я могу помочь только с вашим аккаунтом и безопасными действиями по услугам Мотива.")]
