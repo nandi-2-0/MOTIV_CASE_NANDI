@@ -98,7 +98,9 @@ export default function App() {
       <div className="frame">
         <div className="screen">
           <StatusBar />
-          {!authed && <LoginScreen onLogin={() => { setScreen('home'); setAuthed(true); }} />}
+          {!authed && (READ_ONLY || process.env.REACT_APP_MOTIV_DEMO === '1'
+            ? <LoginScreen onLogin={() => { setScreen('home'); setAuthed(true); }} />
+            : <p className="version">Откройте поддержку в приложении Мотива.</p>)}
 
           {authed && screen === 'home' && (
             <>
