@@ -1,15 +1,8 @@
 import offices from './data/offices.json';
 
 export const OFFICES = offices;
-export const OFFICE_COUNT = offices.length;
 
-export const OFFICE_REGIONS = [
-  { id: 'all', title: 'Все' },
-  { id: 66, title: 'Свердловская' },
-  { id: 45, title: 'Курганская' },
-  { id: 86, title: 'Югра' },
-  { id: 89, title: 'ЯНАО' },
-];
+export const DEFAULT_CITY = 'Екатеринбург';
 
 const DAY = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
 
@@ -88,6 +81,26 @@ export function formatDistance(km) {
   if (km < 1) return `${Math.max(1, Math.round(km * 1000))} м`;
   if (km < 10) return `${km.toFixed(1).replace('.', ',')} км`;
   return `${Math.round(km)} км`;
+}
+
+export function streetLine(office) {
+  const city = normalizeText(office.city);
+  const kept = office.address.split(',').map((part) => part.trim()).filter((part) => {
+    const text = normalizeText(part).replace(/^(г|село|пгт|поселок)\s+/, '');
+    if (text === city || text.endsWith(` ${city}`)) return false;
+    return !/(область|обл\b|округ|автономн|район|\bр-н\b|\bао\b)/.test(text);
+  });
+  return kept.join(', ') || office.address;
+}
+
+export function cityOptions() {
+  const counts = new Map();
+  for (const office of OFFICES) {
+    const item = counts.get(office.city) || { name: office.city, region: office.regionTitle, count: 0 };
+    item.count += 1;
+    counts.set(office.city, item);
+  }
+  return [...counts.values()].sort((a, b) => a.name.localeCompare(b.name, 'ru'));
 }
 
 export function phoneHref(phone) {
