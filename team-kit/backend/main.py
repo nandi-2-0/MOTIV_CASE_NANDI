@@ -28,6 +28,7 @@ from .billing import EXTRA_DATA, Diagnosis, IncompleteBilling, connection_signal
 from .demo import DemoStand, install, local_date
 from .deepseek import DeepSeekTrial
 from .gigachat import GigaChatTrial
+from .followups import select_followups, service_clarification_followups
 from .knowledge_extension import KnowledgeExtension, TETHERING_GUIDE, entities, words
 from .models import (
     DAY_WORDS, TRAFFIC_EXHAUSTED, ModelRouter, OfflineLight, Route, diagnostic_retry, direct_profile_route,
@@ -350,7 +351,9 @@ def options_answer(profile, target, condition):
 def services_for(stand, session, profile, action, query):
     matched = matching_services(profile, query)
     if not matched:
-        return message("Уточните название услуги, которой хотите управлять."), "clarify"
+        event = message("Уточните название услуги, которой хотите управлять.")
+        event["followups"] = service_clarification_followups(profile.services.values(), action, query)
+        return event, "clarify"
     buttons = []
     lines = []
     for service in matched:
@@ -898,6 +901,7 @@ async def respond(app, session, revision, authorization, text, trace):
             elif intent == "kb":
                 query = route.kb_query or "настройки APN режим модема"
                 tethering = query == "режим модема" or "tethering" in entities(text)
+                trace["followup_kb_topic"] = "режим модема" if tethering else query
                 if tethering and knowledge is None:
                     trace["reads"].append("kb/tethering")
                     events.append(message(TETHERING_GUIDE))
@@ -1124,6 +1128,12 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                         events[index] = message(event["summary"] + " Передача оператору в этом режиме недоступна.")
                     elif "buttons" in event:
                         event["buttons"] = [button for button in event["buttons"] if button["kind"] == "reply"]
+            followups = select_followups(
+                trace.get("executed_tasks", ()), trace["outcomes"], events,
+                kb_topic=trace.get("followup_kb_topic", ""),
+            )
+            if followups:
+                events[-1] = {**events[-1], "followups": followups}
             trace["first_content_ms"] = (perf_counter() - start) * 1000
             for event in events:
                 if event["type"] != "error" and (

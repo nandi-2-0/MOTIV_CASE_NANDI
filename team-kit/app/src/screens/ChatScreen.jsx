@@ -1,11 +1,12 @@
-import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useSyncExternalStore } from 'react';
 import useDictation from '../useDictation';
 import { runAgent } from '../agent';
-import { closeAppeal, getToken, handoff, resumeAppealChat, withToken } from '../stand';
+import { closeAppeal, getSessionIdentity, getToken, handoff, resumeAppealChat, subscribeSession, withToken } from '../stand';
 import { IconBack, IconBot, IconSend, IconCopy, IconCheck } from '../icons';
 import FoxJumping from '../components/FoxJumping';
 import ServiceSheet from '../components/ServiceSheet';
 import TopUpSheet from '../components/TopUpSheet';
+import VoiceRecordingBar from '../components/VoiceRecordingBar';
 
 // label — что видно на чипе; text — что подставляется в поле (сейчас совпадает)
 const SUGGESTED = [
@@ -87,6 +88,9 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   const [topUp, setTopUp] = useState(null);         // кнопка пополнения { kind: 'topup', amount }
   const [sheet, setSheet] = useState(null);         // кнопка услуги, для которой открыт диалог подтверждения
   const [copiedId, setCopiedId] = useState(null);
+  const [followups, setFollowups] = useState(null);
+  const sessionIdentity = useSyncExternalStore(subscribeSession, getSessionIdentity);
+  const followupTurn = useRef(0);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const draftRef = useRef(draftMessage);
@@ -94,7 +98,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   const chatBodyRef = useRef(null);
   const inputRef = useRef(null);
   const seeded = useRef(false);
-  const { supported, listening, voiceError, stopVoice, toggleVoice } = useDictation((transcript) => {
+  const { supported, listening, finishing, voiceError, startVoice, finishVoice, stopVoice } = useDictation((transcript) => {
     setDraftMessage((draft) => [draft.trimEnd(), transcript].filter(Boolean).join(' '));
   });
 
@@ -102,9 +106,13 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   useLayoutEffect(() => {
     const body = chatBodyRef.current;
     body.scrollTop = body.scrollHeight;
-  }, [messages, waiting]);
+  }, [messages, waiting, followups]);
 
-  const push = (m) => setMessages((prev) => [...prev, { id: nid(), time: now(), ...m }]);
+  const push = (m) => {
+    const id = nid();
+    setMessages((prev) => [...prev, { id, time: now(), ...m }]);
+    return id;
+  };
 
   const focusDraftEnd = useCallback((text) => {
     requestAnimationFrame(() => {
@@ -135,6 +143,8 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   }, [focusDraftEnd]);
 
   const doHandoff = async (ev) => {
+    followupTurn.current += 1;
+    setFollowups(null);
     const question = ev.question || messagesRef.current.find((m) => m.role === 'user')?.text || '';
     try {
       const r = await handoff({ summary: ev.summary || '', question, checked: ev.checked || null, intent: ev.intent || null });
@@ -147,7 +157,9 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
 
   const sendMessage = useCallback(async (raw) => {
     const text = (raw !== undefined ? raw : draftRef.current).trim();
-    if (!text || busy) return;
+    if (!text || busy || listening) return;
+    const turn = ++followupTurn.current;
+    setFollowups(null);
     setDraftMessage('');
     requestAnimationFrame(() => resizeDraft(inputRef.current));
     const history = messagesRef.current
@@ -165,20 +177,37 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
     setBusy(true);
     setWaiting(true);
     const token = getToken();
+    const identity = getSessionIdentity();
+    let questions = [];
+    let answerId;
+    let completed = true;
     try {
       for await (const ev of runAgent({ message: text, history, token })) {
-        if (token !== getToken()) break;
+        if (token !== getToken() || identity !== getSessionIdentity()) {
+          completed = false;
+          break;
+        }
         if (!ev || !ev.type || ev.type === 'status') continue;
         setWaiting(false);
+        if (ev.type === 'message' || ev.type === 'card') {
+          questions = Array.isArray(ev.followups)
+            ? ev.followups.filter((question) => typeof question === 'string' && question.trim()).slice(0, 3)
+            : [];
+        }
         if (ev.type === 'message') {
-          push({ role: 'assistant', text: ev.text, buttons: ev.buttons });
+          answerId = push({ role: 'assistant', text: ev.text, buttons: ev.buttons });
         } else if (ev.type === 'card') {
-          push({ role: 'assistant', card: { title: ev.title, rows: ev.rows || [] }, buttons: ev.buttons });
+          answerId = push({ role: 'assistant', card: { title: ev.title, rows: ev.rows || [] }, buttons: ev.buttons });
         } else if (ev.type === 'handoff') {
           await doHandoff(ev);
         } else if (ev.type === 'error') {
+          completed = false;
           push({ role: 'assistant', error: true, text: ev.text });
         }
+      }
+      if (completed && answerId && questions.length && identity === getSessionIdentity()
+          && token === getToken() && turn === followupTurn.current) {
+        setFollowups({ identity, answerId, questions });
       }
     } catch (e) {
       push({ role: 'assistant', error: true, text: `Агент недоступен: ${e.message}` });
@@ -186,7 +215,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
       setWaiting(false);
       setBusy(false);
     }
-  }, [busy, persona]);
+  }, [busy, listening, persona]);
 
   // seed с Поддержки / главной — только prefill, без автоотправки
   useEffect(() => {
@@ -199,6 +228,8 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   // Продолжение из «Мои обращения»: история + маркер UI + лиса, пока агент изучает контекст.
   useEffect(() => {
     if (!resumeAppeal?.id) return undefined;
+    followupTurn.current += 1;
+    setFollowups(null);
     const appeal = resumeAppeal;
     const history = mapAppealMessages(appeal.messages);
     setMessages([
@@ -287,6 +318,8 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   };
 
   const clear = () => {
+    followupTurn.current += 1;
+    setFollowups(null);
     stopVoice();
     finishAppeal();
     setMessages([]);
@@ -358,6 +391,16 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
                 )}
                 <span className="t">{m.time}</span>
               </div>
+              {!busy && !resumeAppeal && followups?.answerId === m.id && followups.identity === sessionIdentity && (
+                <div className="chat-followups" role="group" aria-label="Что спросить дальше">
+                  {followups.questions.map((question) => (
+                    <button key={question} type="button" className="msg-action-btn secondary chat-followup"
+                      onClick={() => prefillMessage(question)}>
+                      {question}
+                    </button>
+                  ))}
+                </div>
+              )}
               {!isUser && !m.system && (
                 <div className="msg-actions">
                   <button className={'msg-action' + (copiedId === m.id ? ' done' : '')} onClick={() => copy(m)}>
@@ -374,35 +417,39 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
       </div>
 
       {voiceError && <p className="voice-error" role="status">{voiceError}</p>}
-      <div className="inputbar">
-        <textarea
-          ref={inputRef}
-          rows={1}
-          maxLength={4000}
-          value={draftMessage}
-          onChange={(e) => setDraftMessage(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              if (!listening) sendMessage();
-            }
-          }}
-          placeholder="Задайте свой вопрос"
-          aria-label="Текст сообщения"
-        />
-        {supported && (
-          <button type="button" className="voice-btn" onClick={toggleVoice} disabled={busy}
-            aria-pressed={listening} aria-label={listening ? 'Остановить запись' : 'Голосовой ввод'}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-              <rect x="9" y="2" width="6" height="13" rx="3" />
-              <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8" />
-            </svg>
+      {listening ? (
+        <VoiceRecordingBar finishing={finishing} onCancel={stopVoice} onStop={finishVoice} />
+      ) : (
+        <div className="inputbar">
+          <textarea
+            ref={inputRef}
+            rows={1}
+            maxLength={4000}
+            value={draftMessage}
+            onChange={(e) => setDraftMessage(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendMessage();
+              }
+            }}
+            placeholder="Задайте свой вопрос"
+            aria-label="Текст сообщения"
+          />
+          {supported && (
+            <button type="button" className="voice-btn" onClick={startVoice} disabled={busy}
+              aria-label="Голосовой ввод">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                <rect x="9" y="2" width="6" height="13" rx="3" />
+                <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8" />
+              </svg>
+            </button>
+          )}
+          <button className="send-btn" disabled={!draftMessage.trim() || busy} onClick={() => sendMessage()} aria-label="Отправить">
+            <IconSend />
           </button>
-        )}
-        <button className="send-btn" disabled={!draftMessage.trim() || busy || listening} onClick={() => sendMessage()} aria-label="Отправить">
-          <IconSend />
-        </button>
-      </div>
+        </div>
+      )}
 
       {topUp && <TopUpSheet amount={topUp.amount} onClose={() => setTopUp(null)}
         onDone={() => { setTopUp(null); push({ role: 'assistant', system: true, text: 'Зачисление по этой ссылке подтверждено.' }); onProfileChanged?.(); }} />}

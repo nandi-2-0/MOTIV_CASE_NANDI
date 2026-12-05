@@ -498,8 +498,36 @@ button { font-family: inherit; }
 .send-btn:disabled { background: var(--track); cursor: default; }
 .send-btn svg { width: 20px; height: 20px; }
 .voice-btn { flex: 0 0 44px; height: 44px; display: grid; place-items: center; border: 1px solid var(--track); border-radius: 12px; background: var(--inner); color: #fff; cursor: pointer; }
-.voice-btn[aria-pressed="true"] { border-color: var(--orange); color: var(--orange); }
 .voice-btn svg { width: 20px; height: 20px; }
+/* Индикатор активности диктовки, без измерения громкости. */
+.voice-recording {
+  display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+  border-top: 1px solid var(--line);
+}
+.voice-recording-meter {
+  display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0;
+  min-height: 44px; padding: 0 12px; border-radius: 24px; background: var(--inner);
+}
+.voice-recording-control {
+  display: grid; place-items: center; flex: 0 0 44px; height: 44px;
+  border: 0; border-radius: 50%; cursor: pointer;
+}
+.voice-recording-control svg { width: 21px; height: 21px; }
+.voice-recording-control:disabled { opacity: .55; cursor: default; }
+.voice-recording-cancel { background: var(--inner); color: var(--red); }
+.voice-recording-stop { background: var(--orange); color: var(--bg); }
+.voice-recording-dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--red); }
+.voice-recording-wave {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 3px; flex: 1; min-width: 0; height: 20px; overflow: hidden;
+}
+.voice-recording-wave i {
+  flex: 1 1 3px; min-width: 1px; max-width: 4px; border-radius: 2px; background: var(--orange);
+  animation: voice-wave 280ms cubic-bezier(0.77, 0, 0.175, 1) infinite alternate;
+}
+.voice-recording-time { color: #e8e8e8; font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+@keyframes voice-wave { from { transform: scaleY(.5); opacity: .65; } to { transform: scaleY(1); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .voice-recording-wave i { animation: none; } }
 .voice-error { margin: 0; padding: 6px 14px; color: var(--muted); font-size: 13px; }
 
 /* --- Диагностика «не работает интернет»: шаги + песочные часы --- */
@@ -514,6 +542,18 @@ button { font-family: inherit; }
 .msg-action-btn { display: inline-block; margin-top: 8px; padding: 9px 14px; border-radius: 10px; background: var(--orange); color: #fff !important; border: none; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
 .msg-action-btn.secondary { background: var(--inner); border: 1px solid var(--orange); color: var(--orange) !important; }
 .msg-actions-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.chat-followups {
+  align-self: flex-start; display: flex; flex-direction: column; align-items: flex-start;
+  gap: 8px; max-width: 100%; margin-bottom: 12px;
+}
+.chat-followup.msg-action-btn {
+  margin: 0; min-height: 44px; max-width: 100%; padding: 9px 16px;
+  border-radius: 6px 24px 24px 24px; text-align: left; line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.chat-followup:active { background: var(--recv); }
+.chat-followup:focus-visible { outline: 2px solid var(--orange); outline-offset: 2px; }
+
 .diag-sms-hint { margin-top: 6px; font-size: 12px; color: var(--muted); }
 
 /* ---------- Стенд: вход, карточки, подтверждение услуг ---------- */
