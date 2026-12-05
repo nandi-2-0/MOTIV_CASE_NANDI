@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .billing import Operation, Service, kopecks, parse_profile, rub
 from .fixtures import DEMO_PASSWORD, fixture_profiles
+from .security import SESSION_TOKEN, security_text
 
 
 def local_date():
@@ -23,9 +24,6 @@ def local_date():
 
 def error(status, code, message, **details):
     return JSONResponse({"code": code, "message": message, **details}, status)
-
-
-SESSION_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
 
 
 @dataclass
@@ -121,6 +119,7 @@ class DemoStand(Sessions):
             del self.journal[:1024]
 
     def contains_credential(self, text, session):
+        text = security_text(text)
         now = monotonic()
         return bool(SESSION_TOKEN.search(text)) or any(
             query.expires > now and query.code in text for query in session.queries.values()

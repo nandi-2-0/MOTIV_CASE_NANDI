@@ -460,6 +460,65 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/chat", headers=first, json={"message": "Какой у меня баланс?"})
         self.assertFalse(any(event["type"] == "card" for event in decode_events(response)))
 
+    async def test_failed_logins_are_limited_by_normalized_subscriber(self):
+        self.deny_login = True
+        statuses = []
+        for index in range(35):
+            response = await self.client.post("/oauth/token", data={
+                "grant_type": "password", "username": ("9000000001", "+79000000001", "89000000001")[index % 3],
+                "password": "motiv2026",
+            })
+            statuses.append(response.status_code)
+        self.assertEqual(statuses[:10], [401] * 10)
+        self.assertEqual(statuses[10:], [429] * 25)
+        self.assertEqual(self.requests, [("POST", "/oauth/token")] * 10)
+
+    async def test_source_limit_cannot_be_bypassed_with_forwarded_headers(self):
+        self.deny_login = True
+        statuses = []
+        for index in range(35):
+            response = await self.client.post("/oauth/token", data={
+                "grant_type": "password", "username": f"9{index:09}", "password": "motiv2026",
+            }, headers={"X-Forwarded-For": f"192.0.2.{index}"})
+            statuses.append(response.status_code)
+        self.assertEqual(statuses[:30], [401] * 30)
+        self.assertEqual(statuses[30:], [429] * 5)
+        self.assertEqual(len(self.requests), 30)
+
+    async def test_total_login_limit_also_covers_different_sources(self):
+        self.deny_login = True
+        statuses = []
+        for index in range(125):
+            transport = httpx.ASGITransport(app=self.app, client=(f"192.0.2.{index + 1}", 1000))
+            async with httpx.AsyncClient(base_url="http://test", transport=transport) as client:
+                response = await client.post("/oauth/token", data={
+                    "grant_type": "password", "username": f"9{index:09}", "password": "motiv2026",
+                })
+                statuses.append(response.status_code)
+        self.assertEqual(statuses[:120], [401] * 120)
+        self.assertEqual(statuses[120:], [429] * 5)
+        self.assertEqual(len(self.requests), 120)
+
+    async def test_subscriber_login_limit_expires_without_affecting_other_subscriber(self):
+        now = [0]
+        self.app.state.limits.clock = lambda: now[0]
+        for _ in range(10):
+            await login(self.client, "9000000001")
+        blocked = await self.client.post("/oauth/token", data={
+            "grant_type": "password", "username": "9000000001", "password": "motiv2026",
+        })
+        self.assertEqual(blocked.status_code, 429)
+        await login(self.client, "9000000002")
+        now[0] = 301
+        await login(self.client, "9000000001")
+
+    async def test_malformed_login_form_does_not_reach_upstream(self):
+        for body in ("&".join(f"field{i}=x" for i in range(9)),
+                     "grant_type=password&username=9000000001&password=x&password=y"):
+            response = await self.client.post("/oauth/token", content=body)
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.requests, [])
+
     async def test_site_extends_stand_without_replacing_its_answer(self):
         self.app.state.stand.knowledge = KnowledgeExtension()
         self.expected_kb_q = "Настройка Модема TS-UM6605"

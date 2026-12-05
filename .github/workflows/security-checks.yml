@@ -30,15 +30,16 @@ jobs:
           persist-credentials: false
       - name: Собрать демо
         run: docker compose build
-      - name: Запустить PostgreSQL для тестов
+      - name: Подготовить тестовую PostgreSQL
         run: |
-          docker compose up -d --wait --wait-timeout 60 db
+          docker compose up -d --wait db
           docker compose run --rm --no-deps agent alembic -c backend/alembic.ini upgrade head
       - name: Проверить контракт и защиту
         run: |
           docker compose run --rm --no-deps -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s backend/tests -q
-          docker compose run --rm --no-deps -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s tests -q
-          docker compose run --rm --no-deps -v "$PWD:/work:ro" -w /work agent python -B evaluate.py
+          docker compose run --rm --no-deps -e MOTIV_DATABASE_URL= -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s tests -q
+          docker compose run --rm --no-deps -e MOTIV_DATABASE_URL= -v "$PWD:/work:ro" -w /work agent python -B evaluate.py
+          node --test app/tests/stand-session.test.cjs
       - name: Проверить готовность демо
         run: |
           docker compose up -d --no-build
@@ -156,6 +157,7 @@ jobs:
           docker compose -f docker-compose.prod.yml config --quiet
           docker compose -f docker-compose.yml -f compose.deepseek.yml config --quiet
           docker compose -f docker-compose.yml -f compose.gigachat.yml config --quiet
+          docker compose -f docker-compose.yml -f compose.official.yml config --quiet
 
   images:
     name: Образ контейнера (${{ matrix.service }})
