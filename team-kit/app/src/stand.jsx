@@ -1,23 +1,12 @@
 // Клиент стенда Мотива: вход (по образцу S-02), профиль, база знаний, действия с услугами.
-// Адрес и доступ команды задаются при сборке: REACT_APP_STAND_URL, REACT_APP_CLIENT_ID, REACT_APP_CLIENT_SECRET.
-// В локальном Compose стенд часто за /api; в проде — https://hackathon.motivtelecom.ru.
+// В Compose /api обслуживает сервер. Доступ команды к официальному стенду хранится на сервере.
 // Токен абонента можно передать в адресе, как в WebView приложения: ?token=<access_token>
 
 const RAW_URL = process.env.REACT_APP_STAND_URL;
 export const STAND_URL = (RAW_URL === undefined ? 'http://localhost:8080' : RAW_URL).replace(/\/$/, '');
-const CLIENT_ID = process.env.REACT_APP_CLIENT_ID || 'demo';
-const CLIENT_SECRET = process.env.REACT_APP_CLIENT_SECRET || 'demo';
 const KEY = 'motiv_stand_session';
 const DEMO = process.env.REACT_APP_MOTIV_DEMO === '1';
 export const READ_ONLY = process.env.REACT_APP_MOTIV_READ_ONLY === '1';
-
-// Basic из ASCII client_id:client_secret (как curl -u). Не использовать btoa на произвольном Unicode.
-function basicAuth(id, secret) {
-  const raw = `${id}:${secret}`;
-  let bin = '';
-  for (let i = 0; i < raw.length; i += 1) bin += String.fromCharCode(raw.charCodeAt(i) & 0xff);
-  return `Basic ${btoa(bin)}`;
-}
 
 // Ошибка стенда: { status, code, message } — тексты можно показывать абоненту.
 export class StandError extends Error {
@@ -33,8 +22,14 @@ let session = load();
 
 function load() {
   try {
-    const urlToken = new URLSearchParams(window.location.search).get('token');
-    if (urlToken) return { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true };
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('token')) {
+      const urlToken = url.searchParams.get('token');
+      url.searchParams.delete('token');
+      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+      try { window.sessionStorage.removeItem(KEY); } catch (e) { /* хранилище недоступно */ }
+      return urlToken ? { access_token: urlToken, refresh_token: null, fromUrl: true } : null;
+    }
     const raw = window.sessionStorage.getItem(KEY);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {
@@ -67,8 +62,7 @@ async function tokenRequest(params) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      // READ_ONLY (/api → backend) без Basic; иначе client_id:client_secret (demo или команда)
-      ...(!READ_ONLY ? { Authorization: basicAuth(CLIENT_ID, CLIENT_SECRET) } : {}),
+      ...(DEMO && !READ_ONLY ? { Authorization: 'Basic ' + btoa('demo:demo') } : {}),
     },
     body: new URLSearchParams(params).toString(),
   });
@@ -125,7 +119,7 @@ async function call(path, { method = 'GET', body, query, signal } = {}, retried 
 export const getProfile = () => call('/profile');
 /** GET /kb/search?q=&limit= — opts.signal для отмены при debounce. */
 export const searchKb = (q, limit = 5, opts = {}) =>
-  call('/kb/search', { query: { q, limit }, signal: opts.signal });
+  call('/kb/search', { query: { q, limit: READ_ONLY ? Math.min(limit, 5) : limit }, signal: opts.signal });
 export const checkService = (serviceId, action, proposalId) =>
   call('/services/check', { method: 'POST', body: { service_id: serviceId, action,
     ...(DEMO ? { proposal_id: proposalId } : {}) } });
@@ -138,16 +132,23 @@ export const createPaymentLink = (amount) => call('/payment/link', { method: 'PO
 
 // Ссылки на оплату открываются с токеном абонента во фрагменте (как «телефон абонента»): приложение добавляет его само,
 // поэтому агенту токен в ссылку вставлять не нужно.
-export function withToken(url) {
+export function withToken(url, payment = false) {
   try {
     const base = new URL(STAND_URL ? STAND_URL + '/' : '/', window.location.origin);
     const u = new URL(url, base);
-    if (u.origin === base.origin && u.pathname.startsWith(base.pathname + 'pay/') && !u.hash) {
-      u.hash = `token=${encodeURIComponent(getToken() || '')}`;
+    if (!payment && u.origin === 'https://motivtelecom.ru' && !u.username && !u.password && !u.search && !u.hash) {
+      return u.toString();
     }
-    return u.toString();
+    if (u.origin !== base.origin || u.username || u.password || u.search || u.hash) return null;
+    const path = u.pathname.slice(base.pathname.length);
+    if (!u.pathname.startsWith(base.pathname)) return null;
+    if (payment && /^pay\/[A-Za-z0-9_-]+$/.test(path) && getToken()) {
+      u.hash = `token=${encodeURIComponent(getToken())}`;
+      return u.toString();
+    }
+    return !payment && ['guide/allowlist', 'guide/cooldown'].includes(path) ? u.toString() : null;
   } catch (e) {
-    return url;
+    return null;
   }
 }
 

@@ -10,7 +10,7 @@ from urllib.parse import parse_qs
 import httpx
 from fastapi import FastAPI, Request
 
-from .demo import Session, Sessions, error
+from .demo import SESSION_TOKEN, Session, Sessions, error
 
 
 STAND_URL = "https://hackathon.motivtelecom.ru"
@@ -74,10 +74,10 @@ class OfficialStand(Sessions):
             raise ValueError("Используйте HTTPS-адрес официального стенда МОТИВ")
         return cls(values.get("MOTIV_STAND_CLIENT_ID"), values.get("MOTIV_STAND_CLIENT_SECRET"), knowledge=knowledge)
 
-    def contains_credential(self, text):
-        return self.client_secret in text or any(
-            local_token in text or session.stand_access_token in text
-            for local_token, session in self.tokens.items()
+    def contains_credential(self, text, session):
+        return bool(
+            SESSION_TOKEN.search(text) or self.client_secret in text
+            or (session.stand_access_token and session.stand_access_token in text)
         )
 
     async def request(self, method, path, **kwargs):
@@ -188,9 +188,9 @@ def install_official(app: FastAPI, stand: OfficialStand):
 
     @app.get("/kb/search")
     async def search(request: Request, q: str, limit: int = 5, question: str = ""):
-        if stand.session(request.headers.get("authorization")) is None:
+        if not (session := stand.session(request.headers.get("authorization"))):
             return error(401, 10121, "Сессия истекла, войдите заново.")
         if (not q.strip() or len(q) > 250 or len(question) > 250 or not 1 <= limit <= 5
-                or stand.contains_credential(q) or stand.contains_credential(question)):
+                or stand.contains_credential(q, session) or stand.contains_credential(question, session)):
             return error(400, 0, "Некорректный поисковый запрос.")
         return await read(request, "/kb/search", q=q, limit=limit, question=question)

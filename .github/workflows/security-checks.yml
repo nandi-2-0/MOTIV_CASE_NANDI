@@ -1,0 +1,196 @@
+name: Проверки безопасности МОТИВ
+
+on:
+  pull_request:
+    paths:
+      - 'team-kit/**'
+      - '.github/workflows/security-checks.yml'
+      - '.github/scripts/security_delta.py'
+  workflow_dispatch:
+  schedule:
+    - cron: '35 3 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969
+
+jobs:
+  security:
+    name: Сборка, тесты и готовность демо
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: team-kit
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Собрать демо
+        run: docker compose build
+      - name: Проверить контракт и защиту
+        run: |
+          docker compose run --rm --no-deps -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s backend/tests -q
+          docker compose run --rm --no-deps -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s tests -q
+          docker compose run --rm --no-deps -v "$PWD:/work:ro" -w /work agent python -B evaluate.py
+      - name: Проверить готовность демо
+        run: |
+          docker compose up -d --no-build
+          if ! health=$(curl --fail --silent --show-error --retry 10 --retry-all-errors \
+            --retry-delay 1 --retry-max-time 30 --max-time 3 http://127.0.0.1:3000/api/health); then
+            docker compose ps --all
+            docker compose logs --tail 50 app agent
+            exit 1
+          fi
+          python3 -c 'import json, sys; data = json.loads(sys.argv[1]); sys.exit(data.get("ok") is not True or data.get("demo") is not True)' "$health"
+      - name: Остановить демо
+        if: always()
+        run: docker compose down
+
+  dependencies:
+    name: Зависимости фронтенда
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: security-base
+          persist-credentials: false
+      - name: Проверить зависимости клиента
+        run: |
+          audit() {
+            local directory=$1 report=$2 status=0
+            (cd "$directory" && npm audit --audit-level=high --json) > "$report" || status=$?
+            if [ "$status" -gt 1 ]; then return "$status"; fi
+          }
+          baseline=-
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            baseline="$RUNNER_TEMP/npm-base.json"
+            audit security-base/team-kit/app "$baseline"
+          fi
+          audit team-kit/app "$RUNNER_TEMP/npm-pr.json"
+          python3 .github/scripts/security_delta.py npm "$RUNNER_TEMP/npm-pr.json" "$baseline"
+
+  secrets:
+    name: Секреты в истории Git
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Проверить историю без вывода секретов
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" \
+            --entrypoint sh ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            -ec 'git -c safe.directory=/src -C /src rev-parse --git-dir >/dev/null
+                 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/src \
+                   gitleaks git --log-opts=--all --redact=100 --no-banner /src'
+
+  source:
+    name: Исходный код и конфигурация
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: security-base
+          persist-credentials: false
+      - name: Проверить Python и JavaScript
+        run: |
+          docker run --rm -v "$PWD/team-kit:/src:ro" -w /src semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 \
+            semgrep scan --config p/default --metrics off --disable-version-check --no-git-ignore --exclude Dockerfile --strict --json \
+            backend app/src agent-example > "$RUNNER_TEMP/semgrep.json"
+          python3 - "$RUNNER_TEMP/semgrep.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as report:
+              findings = json.load(report)["results"]
+          for item in findings:
+              print(item["extra"]["severity"], item["path"], item["start"]["line"], item["check_id"])
+          print("Всего находок:", len(findings))
+          raise SystemExit(any(item["extra"]["severity"] == "ERROR" for item in findings))
+          PY
+      - name: Проверить Dockerfile и конфигурации
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+          scan() {
+            local directory=$1
+            shift
+            docker run --rm -v "$directory:/src:ro" -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" \
+              config --skip-dirs '**/node_modules' --severity HIGH,CRITICAL --format json --timeout 5m "$@" /src
+          }
+          baseline=-
+          freeze=()
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            baseline="$RUNNER_TEMP/config-base.json"
+            scan "$PWD/security-base/team-kit" > "$baseline"
+            freeze=(--skip-check-update)
+          fi
+          scan "$PWD/team-kit" "${freeze[@]}" > "$RUNNER_TEMP/config-pr.json"
+          python3 .github/scripts/security_delta.py config "$RUNNER_TEMP/config-pr.json" "$baseline"
+      - name: Проверить все варианты Compose
+        if: ${{ !cancelled() }}
+        working-directory: team-kit
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.prod.yml config --quiet
+          docker compose -f docker-compose.yml -f compose.deepseek.yml config --quiet
+          docker compose -f docker-compose.yml -f compose.gigachat.yml config --quiet
+
+  images:
+    name: Образ контейнера (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [app, agent]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: security-base
+          persist-credentials: false
+      - name: Собрать внешний образ и проверить его пакеты
+        env:
+          SCAN_SERVICE: ${{ matrix.service }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+          scan() {
+            local directory=$1 label=$2
+            shift 2
+            docker compose -p "motiv-$label" -f "$directory/docker-compose.prod.yml" build "$SCAN_SERVICE" >&2
+            docker save "motiv-$label-$SCAN_SERVICE" -o "$RUNNER_TEMP/image.tar"
+            docker run --rm -v "$RUNNER_TEMP/image.tar:/input/image.tar:ro" \
+              -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" \
+              image --input /input/image.tar --scanners vuln --severity HIGH,CRITICAL --format json --timeout 10m --no-progress "$@"
+          }
+          baseline=-
+          freeze=()
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            baseline="$RUNNER_TEMP/image-base.json"
+            scan security-base/team-kit base > "$baseline"
+            freeze=(--skip-db-update --skip-java-db-update)
+          fi
+          scan team-kit pr "${freeze[@]}" > "$RUNNER_TEMP/image-pr.json"
+          python3 .github/scripts/security_delta.py image "$RUNNER_TEMP/image-pr.json" "$baseline"
