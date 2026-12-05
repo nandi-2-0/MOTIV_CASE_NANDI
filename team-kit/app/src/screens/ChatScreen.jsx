@@ -3,7 +3,6 @@ import useDictation from '../useDictation';
 import { runAgent } from '../agent';
 import { getToken, handoff, withToken } from '../stand';
 import { IconBack, IconBot, IconSend, IconCopy, IconCheck } from '../icons';
-import Hourglass from '../components/Hourglass';
 import FoxJumping from '../components/FoxJumping';
 import ServiceSheet from '../components/ServiceSheet';
 import TopUpSheet from '../components/TopUpSheet';
@@ -73,7 +72,6 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
   }, [messages, waiting]);
 
   const push = (m) => setMessages((prev) => [...prev, { id: nid(), time: now(), ...m }]);
-  const patch = (id, fn) => setMessages((prev) => prev.map((m) => (m.id === id ? fn(m) : m)));
 
   const focusDraftEnd = useCallback((text) => {
     requestAnimationFrame(() => {
@@ -133,38 +131,24 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
     setBusy(true);
     setWaiting(true);
     const token = getToken();
-    let stepsId = null;
-    const closeSteps = () => { if (stepsId) patch(stepsId, (m) => ({ ...m, done: true })); };
     try {
       for await (const ev of runAgent({ message: text, history, token })) {
         if (token !== getToken()) break;
+        if (!ev || !ev.type || ev.type === 'status') continue;
         setWaiting(false);
-        if (!ev || !ev.type) continue;
-        if (ev.type === 'status') {
-          if (!stepsId) {
-            stepsId = nid();
-            setMessages((prev) => [...prev, { id: stepsId, role: 'assistant', steps: [ev.label], time: now() }]);
-          } else {
-            patch(stepsId, (m) => ({ ...m, steps: [...m.steps, ev.label] }));
-          }
-        } else if (ev.type === 'message') {
-          closeSteps();
+        if (ev.type === 'message') {
           push({ role: 'assistant', text: ev.text, buttons: ev.buttons });
         } else if (ev.type === 'card') {
-          closeSteps();
           push({ role: 'assistant', card: { title: ev.title, rows: ev.rows || [] }, buttons: ev.buttons });
         } else if (ev.type === 'handoff') {
-          closeSteps();
           await doHandoff(ev);
         } else if (ev.type === 'error') {
-          closeSteps();
           push({ role: 'assistant', error: true, text: ev.text });
         }
       }
     } catch (e) {
       push({ role: 'assistant', error: true, text: `Агент недоступен: ${e.message}` });
     } finally {
-      closeSteps();
       setWaiting(false);
       setBusy(false);
     }
@@ -239,20 +223,7 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
         )}
 
         {messages.map((m) => {
-          if (m.steps) {
-            return (
-              <div key={m.id} className="diag-steps">
-                {m.steps.map((label, i) => {
-                  const active = !m.done && i === m.steps.length - 1;
-                  return (
-                    <div key={i} className={'diag-step' + (active ? '' : ' done')}>
-                      {active ? <Hourglass /> : <span className="tick">✓</span>}<span>{label}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            );
-          }
+          if (m.steps) return null;
           const isUser = m.role === 'user';
           return (
             <React.Fragment key={m.id}>
