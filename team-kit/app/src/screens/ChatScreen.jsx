@@ -4,6 +4,7 @@ import { runAgent } from '../agent';
 import { getToken, handoff, withToken } from '../stand';
 import { IconBack, IconBot, IconSend, IconCopy, IconCheck } from '../icons';
 import Hourglass from '../components/Hourglass';
+import FoxJumping from '../components/FoxJumping';
 import ServiceSheet from '../components/ServiceSheet';
 import TopUpSheet from '../components/TopUpSheet';
 
@@ -288,7 +289,7 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
           );
         })}
 
-        {waiting && <div className="typing"><span /><span /><span /></div>}
+        {waiting && <FoxJumping />}
       </div>
 
       {voiceError && <p className="voice-error" role="status">{voiceError}</p>}
