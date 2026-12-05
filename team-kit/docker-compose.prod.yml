@@ -6,8 +6,9 @@ services:
       context: ./app
       args:
         MOTIV_READ_ONLY: "1"
-        REACT_APP_STAND_URL: ${STAND_URL:-/api}
-        REACT_APP_AGENT_URL: ${AGENT_PUBLIC_URL:-/api/chat}
+        # Браузер обращается к локальному API. Секреты команды читает только backend.
+        REACT_APP_STAND_URL: /api
+        REACT_APP_AGENT_URL: /api/chat
         REACT_APP_MOTIV_DEMO: "0"
     ports: ["127.0.0.1:3011:8080"]
     depends_on:
