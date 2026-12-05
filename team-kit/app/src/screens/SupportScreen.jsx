@@ -89,27 +89,32 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
   const [articles, setArticles] = useState(null);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState('');
-  const { supported, listening, voiceError, toggleVoice } = useDictation((transcript) => {
-    setQuery((value) => [value.trimEnd(), transcript].filter(Boolean).join(' '));
-    setArticles(null);
-    setSearchError('');
-  });
-
-  const submitSearch = async (event) => {
-    event.preventDefault();
-    const text = query.trim();
-    if (!text || searching || listening) return;
+  const runSearch = async (text) => {
+    if (!text || searching) return;
     setSearching(true);
     setSearchError('');
     setArticles(null);
     try {
       const { results = [], supplement } = await searchKb(text);
-      setArticles([...results, ...(supplement ? [supplement] : [])]);
-    } catch {
-      setSearchError('Поиск временно недоступен. Попробуйте ещё раз.');
+      setArticles([...(Array.isArray(results) ? results : []), ...(supplement ? [supplement] : [])]);
+    } catch (error) {
+      setSearchError(error.status === 401
+        ? 'Сессия истекла. Войдите заново, чтобы искать по базе знаний.'
+        : 'Поиск временно недоступен. Попробуйте ещё раз.');
     } finally {
       setSearching(false);
     }
+  };
+  const { listening, voiceError, toggleVoice, stopVoice } = useDictation((transcript) => {
+    const text = [query.trim(), transcript].filter(Boolean).join(' ').slice(0, 250);
+    setQuery(text);
+    runSearch(text);
+  });
+
+  const submitSearch = (event) => {
+    event.preventDefault();
+    stopVoice();
+    runSearch(query.trim());
   };
 
   return (
@@ -120,7 +125,7 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
 
       <form className="sup-search" onSubmit={submitSearch}>
         <button type="submit" className="sup-search-mic" aria-label="Искать"
-          disabled={!query.trim() || searching || listening}>
+          disabled={!query.trim() || searching}>
           <FiSearch
           className="sup-search-ic"
           size={20}
@@ -133,10 +138,12 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
         <input
           className="sup-search-input"
           type="search"
+          enterKeyHint="search"
+          maxLength={250}
           placeholder="Поиск по вопросам, тарифам и услугам..."
           value={query}
           disabled={searching}
-          onChange={(event) => { setQuery(event.target.value); setArticles(null); setSearchError(''); }}
+          onChange={(event) => { stopVoice(); setQuery(event.target.value); setArticles(null); setSearchError(''); }}
           aria-label="Поиск по поддержке"
         />
         <button
@@ -145,14 +152,16 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
           aria-label={listening ? 'Остановить запись' : 'Голосовой поиск'}
           aria-pressed={listening}
           onClick={toggleVoice}
-          disabled={!supported || searching}
+          disabled={searching}
         >
           <FiMic size={20} strokeWidth={1.8} style={{ flexShrink: 0 }} aria-hidden="true" />
         </button>
       </form>
 
-      {(voiceError || searchError || searching) && (
-        <p className="voice-error" role="status">{voiceError || searchError || 'Ищем в базе знаний…'}</p>
+      {(searching || listening || searchError || voiceError) && (
+        <p className="voice-error" role="status">
+          {searching ? 'Ищем в базе знаний…' : searchError || voiceError || 'Слушаю…'}
+        </p>
       )}
       {articles && <section className="sup-search-results" aria-label="Результаты поиска">
         {articles.length === 0 && <p>По этому запросу ничего не найдено.</p>}

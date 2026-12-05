@@ -28,8 +28,19 @@ export default function useDictation(onTranscript) {
       recognitionRef.current.stop();
       return;
     }
-    if (!supported) return;
-    const recognition = new SpeechRecognition();
+    if (!supported) {
+      setVoiceError(window.isSecureContext
+        ? 'Этот браузер не поддерживает диктовку. Попробуйте Chrome или введите запрос вручную.'
+        : 'Для микрофона откройте страницу по HTTPS или через localhost.');
+      return;
+    }
+    let recognition;
+    try {
+      recognition = new SpeechRecognition();
+    } catch {
+      setVoiceError('Не удалось запустить микрофон.');
+      return;
+    }
     recognition.lang = 'ru-RU';
     recognitionRef.current = recognition;
     setVoiceError('');

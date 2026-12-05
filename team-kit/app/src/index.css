@@ -198,6 +198,7 @@ button { font-family: inherit; }
   color: var(--orange); cursor: default; opacity: .95;
 }
 .sup-search-mic svg { width: 22px; height: 22px; }
+.sup-search-mic[aria-pressed] { min-width: 40px; min-height: 36px; align-items: center; justify-content: center; }
 .sup-search-mic:disabled { color: var(--orange); opacity: 1; }
 .sup-search-mic:not(:disabled) { cursor: pointer; }
 .sup-search-mic[aria-pressed="true"] { color: #fff; }
