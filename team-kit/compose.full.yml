@@ -1,0 +1,24 @@
+services:
+  app:
+    build:
+      args:
+        MOTIV_READ_ONLY: "0"
+    ports: !override
+      - "127.0.0.1:3003:80"
+
+  agent:
+    ports: !reset []
+    environment:
+      MOTIV_DEMO: "0"
+      MOTIV_OFFICIAL_READ: "0"
+      MOTIV_OFFICIAL_FULL: "1"
+      MOTIV_OFFICIAL_MODEL: deepseek
+    secrets:
+      - motiv_stand
+      - deepseek_api_key
+
+secrets:
+  motiv_stand:
+    file: ./.secrets/motiv_stand.env
+  deepseek_api_key:
+    file: ./.secrets/deepseek_api_key

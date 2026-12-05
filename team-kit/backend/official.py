@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
 from urllib.parse import parse_qs
+from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
@@ -50,7 +51,7 @@ class StandError(Exception):
 class OfficialStand(Sessions):
     read_only = True
 
-    def __init__(self, client_id, client_secret, *, transport=None, knowledge=None):
+    def __init__(self, client_id, client_secret, *, transport=None, knowledge=None, read_only=True):
         super().__init__()
         if not client_id or not client_secret:
             raise ValueError("Нужны client_id и client_secret команды МОТИВ")
@@ -58,9 +59,16 @@ class OfficialStand(Sessions):
         self.client_secret = client_secret
         self.transport = transport
         self.knowledge = knowledge
+        self.read_only = read_only
+
+    def proposal(self, session, service, action):
+        key = secrets.token_urlsafe(24)
+        session.proposals = {k: v for k, v in session.proposals.items() if v[2] > monotonic()}
+        session.proposals[key] = (service, action, monotonic() + 600)
+        return key
 
     @classmethod
-    def from_file(cls, path, *, knowledge=None):
+    def from_file(cls, path, *, knowledge=None, read_only=True):
         values = {}
         for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
             name, marker, value = line.partition("=")
@@ -72,7 +80,8 @@ class OfficialStand(Sessions):
             values[name.strip()] = value
         if values.get("MOTIV_STAND_URL", "").rstrip("/") != STAND_URL:
             raise ValueError("Используйте HTTPS-адрес официального стенда МОТИВ")
-        return cls(values.get("MOTIV_STAND_CLIENT_ID"), values.get("MOTIV_STAND_CLIENT_SECRET"), knowledge=knowledge)
+        return cls(values.get("MOTIV_STAND_CLIENT_ID"), values.get("MOTIV_STAND_CLIENT_SECRET"),
+                   knowledge=knowledge, read_only=read_only)
 
     def contains_credential(self, text):
         return self.client_secret in text or any(
@@ -101,7 +110,28 @@ class OfficialStand(Sessions):
             raise StandError(response.status_code, code, "Стенд отклонил вход тестового абонента.")
         if response.status_code == 401:
             raise StandError(401, 10121, "Сессия истекла, войдите заново.")
+        if type(code) is int and 10200 <= code <= 10312:
+            raise StandError(response.status_code, code, payload.get("message", "Стенд отклонил действие."))
         raise StandError(502, 0, READ_ERROR)
+
+    async def action(self, session, path, body=None, *, method="POST"):
+        if self.read_only:
+            raise StandError(403, 0, "Действия в режиме чтения недоступны.")
+        allowed = {"/services/check", "/services/confirm", "/payment/link", "/handoff", "/reset"}
+        payment_status = method == "GET" and re.fullmatch(r"/payment/[A-Za-z0-9_-]+", path)
+        if not (method == "POST" and path in allowed or payment_status):
+            raise ValueError("Недопустимое действие стенда")
+        return await self.request(method, path, **({"json": body} if method == "POST" else {}),
+                                  headers={"Authorization": f"Bearer {session.stand_access_token}"})
+
+    def human_url(self, session, path):
+        parsed = urlsplit(path)
+        if parsed.scheme and (parsed.scheme != "https" or parsed.netloc != urlsplit(STAND_URL).netloc):
+            raise StandError(502, 0, "Стенд вернул неизвестную страницу.")
+        resource = parsed.path if parsed.path.startswith("/") else "/" + parsed.path.removeprefix("./")
+        if resource != "/phone" and not re.fullmatch(r"/pay/[A-Za-z0-9_-]+", resource):
+            raise StandError(502, 0, "Стенд вернул неизвестную страницу.")
+        return STAND_URL + resource + "#token=" + quote(session.stand_access_token, safe="")
 
     async def start_session(self, number, password):
         payload = await self.request("POST", "/oauth/token", auth=(self.client_id, self.client_secret), data={
@@ -194,3 +224,131 @@ def install_official(app: FastAPI, stand: OfficialStand):
                 or stand.contains_credential(q) or stand.contains_credential(question)):
             return error(400, 0, "Некорректный поисковый запрос.")
         return await read(request, "/kb/search", q=q, limit=limit, question=question)
+
+    if stand.read_only:
+        return
+
+    async def perform(request, path, body=None, method="POST"):
+        session = stand.session(request.headers.get("authorization"))
+        if session is None:
+            return error(401, 10121, "Сессия истекла, войдите заново.")
+        try:
+            async with session.lock:
+                if stand.session(request.headers.get("authorization")) is not session:
+                    return error(401, 10121, "Сессия изменилась.")
+                payload = await stand.action(session, path, body, method=method)
+            return payload
+        except StandError as exc:
+            return error(exc.status, exc.code, str(exc))
+
+    @app.post("/services/check")
+    async def check_service(request: Request):
+        session = stand.session(request.headers.get("authorization"))
+        if session is None:
+            return error(401, 10121, "Требуется вход.")
+        body = await request.json()
+        service_id, action = body.get("service_id"), body.get("action")
+        if type(service_id) is not int or action not in {"activate", "deactivate"}:
+            return error(400, 10200, "Укажите услугу и действие.")
+        proposal_id = body.get("proposal_id")
+        if proposal_id:
+            proposal = session.proposals.get(proposal_id)
+            if not proposal or proposal[:2] != (service_id, action) or proposal[2] <= monotonic():
+                return error(403, 10200, "Запросите предложение услуги заново.")
+        result = await perform(request, "/services/check", {"service_id": service_id, "action": action})
+        if isinstance(result, dict) and isinstance(result.get("query_id"), str):
+            session.queries[result["query_id"]] = (service_id, action, monotonic() + 300)
+        return result
+
+    @app.post("/services/confirm")
+    async def confirm_service(request: Request):
+        session = stand.session(request.headers.get("authorization"))
+        if session is None:
+            return error(401, 10121, "Требуется вход.")
+        body = await request.json()
+        query_id, code = body.get("query_id"), body.get("verify_code")
+        query = session.queries.get(query_id) if isinstance(query_id, str) else None
+        if not query or query[2] <= monotonic():
+            return error(404, 10210, "Запрос услуги не найден или истёк.")
+        if not isinstance(code, str) or not re.fullmatch(r"\d{6}", code):
+            return error(400, 10213, "Введите шестизначный код.")
+        result = await perform(request, "/services/confirm", {"query_id": query_id, "verify_code": code})
+        if isinstance(result, dict) and result.get("ok"):
+            session.queries.pop(query_id, None)
+            session.proposals.clear()
+            session.previous = ()
+            session.support_facts.clear()
+        return result
+
+    @app.post("/payment/link")
+    async def payment_link(request: Request):
+        from decimal import Decimal, InvalidOperation
+        session = stand.session(request.headers.get("authorization"))
+        if session is None:
+            return error(401, 10121, "Требуется вход.")
+        try:
+            amount = Decimal(str((await request.json()).get("amount")))
+            if not amount.is_finite() or not 1 <= amount <= 15000 or amount * 100 != (amount * 100).to_integral_value():
+                raise ValueError
+        except (InvalidOperation, ValueError, TypeError):
+            return error(400, 10300, "Введите сумму от 1 ₽ с точностью до копейки.")
+        result = await perform(request, "/payment/link", {"amount": float(amount)})
+        if isinstance(result, dict) and isinstance(result.get("url"), str):
+            try:
+                result["url"] = stand.human_url(session, result["url"])
+            except StandError as exc:
+                return error(exc.status, exc.code, str(exc))
+        return result
+
+    @app.get("/payment/status/{payment_id}")
+    async def payment_status(request: Request, payment_id: str):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", payment_id):
+            return error(400, 10310, "Некорректная ссылка.")
+        result = await perform(request, f"/payment/{payment_id}", method="GET")
+        if isinstance(result, dict):
+            return {"paid": result.get("status") == "paid" or result.get("paid") is True}
+        return result
+
+    @app.post("/handoff")
+    async def handoff(request: Request):
+        from .demo import HandoffIn
+        body = HandoffIn.model_validate(await request.json())
+        if stand.contains_credential(str(body.model_dump())):
+            return error(400, 10110, "Уберите коды и данные входа из обращения.")
+        return await perform(request, "/handoff", body.model_dump())
+
+    @app.post("/reset")
+    async def reset(request: Request):
+        result = await perform(request, "/reset", {})
+        session = stand.session(request.headers.get("authorization"))
+        if isinstance(result, dict) and result.get("ok") and session:
+            session.proposals.clear()
+            session.queries.clear()
+            session.previous = ()
+            session.support_facts.clear()
+            session.diagnostic_step = ""
+            session.shown_operations = ()
+            session.last_charge_scope = (None, None)
+            session.last_payment_scope = (None, None)
+            session.unresolved_turns = 0
+            session.pending_request = ""
+        return result
+
+    @app.get("/human/phone")
+    async def phone_link(request: Request):
+        session = stand.session(request.headers.get("authorization"))
+        if session is None:
+            return error(401, 10121, "Требуется вход.")
+        return {"url": stand.human_url(session, "/phone")}
+
+    @app.get("/phone")
+    async def phone_page():
+        from fastapi.responses import HTMLResponse
+        return HTMLResponse("""<!doctype html><meta charset="utf-8"><title>Телефон абонента</title>
+<p id="state">Открываем телефон абонента…</p><script>
+const token = new URLSearchParams(location.hash.slice(1)).get('token');
+history.replaceState(null, '', location.pathname);
+fetch('./human/phone', {headers:{Authorization:'Bearer ' + token}})
+.then(async response => {const data=await response.json(); if (!response.ok) throw Error(data.message); location.replace(data.url);})
+.catch(() => {document.getElementById('state').textContent='Вернитесь в приложение и войдите заново.';});
+</script>""", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})

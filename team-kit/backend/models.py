@@ -8,15 +8,19 @@ from datetime import date, datetime
 from time import perf_counter
 from typing import Protocol
 
+from .billing_queries import billing_read_requested, debit_query, number_block_requested, refund_requested
+from .intent_graph import retrieve_intent
+
 
 INTENTS = frozenset({
     "balance", "coverage", "tariff", "packs", "next_charge", "charges", "payments", "diagnose",
     "activate", "deactivate", "refund", "operator", "kb", "clarify", "off_topic",
-    "service_price", "service_options", "debt", "connection_blockers",
+    "service_price", "service_options", "debt", "connection_blockers", "number_block",
 })
 ACTION_INTENTS = {"activate", "deactivate"}
 READ_PARAMETERS = {
     "charges": {"period", "amount", "target"},
+    "refund": {"period", "amount", "target"},
     "payments": {"period", "amount"},
     "packs": {"data", "minutes", "sms"},
     "service_price": {"target"},
@@ -214,7 +218,7 @@ _BALANCE_BACKGROUND = (
     r"(?:деньг\w*|бабк\w*|средств\w*)\s+(?:на\s+\w+\s+)?(?:вроде\s+)?(?:есть|на месте)"
     r"|баланс\w*\s+(?:вроде\s+)?положительн\w*|на\s+балансе\s+(?:деньг\w*|средств\w*)\s+есть"
 )
-_KB = r"роуминг|за\s+границ|режим\w*\s+модем|модем|\bapn\b|точк\w*\s+доступ|бел\w*\s+списк|\bразда\w*\s+интернет"
+_KB = r"роуминг|за\s+границ|режим\w*\s+модем|модем|\bapn\b|точк\w*\s+доступ|бел\w*\s+списк|\bразда\w*\s+(?:мобильн\w*\s+)?интернет"
 _MOTIV = r"\bмотив\w*\b|\bсим-карт\w*|тариф|абонент|абонплат|платеж|связь|интернет|\bуслуг\w*"
 _OFF_TOPIC = (
     r"погод\w*|фильм\w*|сериал\w*|рецепт\w*|\bстих(?:и|отворен\w*)?\b|"
@@ -281,6 +285,9 @@ _DIRECT_PATTERNS = {
 def direct_profile_route(message: str) -> Route | None:
     """Однозначные запросы чтения, полностью покрытые правилами."""
     text = " ".join(_normalize(message).split())
+    local_intent = retrieve_intent(message)
+    if local_intent:
+        return Route((local_intent,), False, "", "rules", (), 0)
     if re.fullmatch(r"проверь(?:те)? (?:мой )?(?:мобильный интернет|связь)[.!?]*", text):
         return Route(("diagnose",), False, "", "rules", (), 0)
     text = _DIRECT_PREFIX.sub("", text, count=1).strip(" .?!")
@@ -346,8 +353,14 @@ def _service_actions(segment: str, *, require_target: bool = True) -> list[str]:
     actions = []
     for intent, pattern in (("activate", _ACTIVATE), ("deactivate", _DEACTIVATE)):
         for match in re.finditer(pattern, segment):
-            if _has(_NEGATION, segment[:match.start()]) or match.group().endswith(
-                ("чение", "чения", "ция", "ции")
+            before, after = segment[:match.start()], segment[match.end():]
+            past_or_noun = match.group().endswith(("л", "ла", "ли", "ло", "чение", "чения", "ция", "ции"))
+            speaker_action = _has(r"\b(?:сам|сама|самостоятельно)\s+$", before)
+            declined = _has(_NEGATION, before) or _has(r"\bне\s+(?:прошу|хочу)\s+(?:вас\s+)?(?:ничего\s+)?$", before)
+            if past_or_noun or speaker_action or declined:
+                continue
+            if match.group().startswith("отмен") and re.match(
+                r"\s+(?:\w+\s+){0,2}(?:списани\w*|операци\w*|платеж\w*)\b", after
             ):
                 continue
             if not require_target or _has(_CHANGE_SERVICE, segment) or re.fullmatch(pattern, segment):
@@ -359,6 +372,8 @@ def _service_actions(segment: str, *, require_target: bool = True) -> list[str]:
 def service_changes_declined(text: str) -> bool:
     text = _normalize(text)
     if _has(r"\b(?:ничего\s+(?:пока\s+)?не\s+меня\w*|менять\s+ничего\s+не\s+(?:надо|нужно))\b", text):
+        return True
+    if _has(rf"\b(?:{_ACTIVATE}|{_DEACTIVATE})\b\s+(?:пока\s+)?(?:ничего\s+)?не\s+(?:надо|нужно|прошу|хочу)\b", text):
         return True
     if _has(_READ_INSTEAD, text) and _has(r"\b(?:цен\w*|стоимост\w*|стои\w*|обойд\w*|только)\b", text):
         return True
@@ -433,6 +448,15 @@ def direct_traffic_offer(text: str) -> bool:
     ))
 
 
+def catalog_options_requested(text: str) -> bool:
+    text = _normalize(text)
+    target = r"\b(?:пакет\w*|вариант\w*|дополнительн\w*\s+(?:гигабайт\w*|интернет\w*))\b"
+    availability = r"\b(?:доступ\w*|выбрат\w*|докуп\w*|можно\s+взят\w*)\b"
+    return any(_has(target, clause) and _has(availability, clause) and _has(
+        r"\b(?:какие|какой|что|покаж\w*|подскажи\w*|предлож\w*)\b", clause
+    ) for clause in _service_clauses(text))
+
+
 def refund_reference(text: str) -> bool:
     return _has(_REFUND_REFERENCE, _normalize(text))
 
@@ -449,12 +473,20 @@ def payment_problem(text: str) -> bool:
 
 def payment_lookup(text: str) -> bool:
     text = _normalize(text)
+    if incoming_history_only(text):
+        return True
     if payment_problem(text) or not _has(_PAYMENT_CONTEXT, text):
         return False
     return _has(_PAYMENT_QUERY, text) or _has(r"\bвходящ\w+\s+\d+\s*(?:₽|руб)|\bпришло на номер\b", text) or any(
         _has(_PAYMENT_ARRIVAL, clause) and (_has(_PAYMENT_REFERENCE, clause) or _has(_PAYMENT_CONTEXT, clause))
         for clause in _service_clauses(text)
     )
+
+
+def incoming_history_only(text: str) -> bool:
+    text = _normalize(text)
+    incoming = r"\b(?:поступлен\w*|пополнен\w*|зачислен\w*|входящ\w+\s+(?:операц|платеж)\w*|пришл[ои]\s+на\s+(?:номер|счет|баланс)\w*)\b"
+    return bool(_has(incoming, text) and _has(r"\b(?:без\s+списан\w*|только\b)", text))
 
 
 def _yesterday(text: str) -> bool:
@@ -468,6 +500,10 @@ def _explicit_service_queries(message: str):
 
 
 def handoff_grounded(text: str, previous: tuple[str, ...], intent: str) -> bool:
+    if intent == "refund":
+        decision = refund_requested(text, previous)
+        if decision is not None:
+            return decision
     normalized = _normalize(text)
     if intent == "operator" and _has(
         rf"\b{_HUMAN}\s+(?:мне\s+)?не\s+нуж\w*"
@@ -476,6 +512,12 @@ def handoff_grounded(text: str, previous: tuple[str, ...], intent: str) -> bool:
         normalized,
     ):
         return False
+    if intent == "operator" and _has(
+        r"\b(?:нуж\w*|получ\w*|выда\w*|замен\w*|восстанов\w*)\b[^.!?]{0,30}"
+        r"\b(?:нов\w*\s+сим[ -]?карт\w*|замен\w*\s+сим[ -]?карт\w*|дубликат\w*\s+сим[ -]?карт\w*)\b",
+        normalized,
+    ):
+        return True
     return any(intent in _known_intents(_normalize(segment), previous) for segment in _service_clauses(text)) or (
         intent == "operator" and (payment_problem(normalized) or _follow_up(normalized, previous)[0] == "operator")
     )
@@ -483,9 +525,9 @@ def handoff_grounded(text: str, previous: tuple[str, ...], intent: str) -> bool:
 
 def _known_intents(segment: str, previous: tuple[str, ...]) -> list[str]:
     labels = []
-    refund = not _has(r"\bвозврат\w*\s+не\s+нуж\w*|\bне\s+верн\w*|\bвозвраща\w*[^.!?]{0,16}\bне\s+прошу", segment) and (
-        _has(_REFUND, segment) or (_has(r"\bверн(?:и|ите|уть)\b", segment)
-                                  and ("charges" in previous or refund_reference(segment)))
+    proposed_refund = refund_requested(segment, previous)
+    refund = proposed_refund if proposed_refund is not None else (
+        _has(_REFUND, segment) and not re.search(r'[«»“”"]', segment)
     )
     fee_date = _has(_FEE_DATE, segment)
     action_labels = _service_actions(segment)
@@ -494,7 +536,7 @@ def _known_intents(segment: str, previous: tuple[str, ...]) -> list[str]:
         labels.append("refund")
     elif fee_date:
         labels.append("next_charge")
-    elif _has(_CHARGES, segment):
+    elif _has(_CHARGES, segment) or billing_read_requested(segment):
         labels.append("charges")
     if diagnosis_requested(segment):
         labels.append("diagnose")
@@ -519,7 +561,7 @@ def recover_read_tasks(text, intents, parameters):
     normalized = _normalize(text)
     tasks = set()
     if "packs" in parameters or _has(
-        rf"\b(?:сколько|остал\w*|остат\w*|есть\s+ли)\b[^.!?]{{0,62}}\b{_UNITS}\b"
+        rf"\b(?:сколько|оста(?:л|вш)\w*|остат\w*|есть\s+ли)\b[^.!?]{{0,62}}\b{_UNITS}\b"
         rf"|\b{_UNITS}\b[^.!?]{{0,30}}\bостал\w*\b", normalized
     ):
         if not _has(r"\b(?:как|почему)\b[^.!?]{0,20}\b(?:не получается|не пускает)", normalized):
@@ -534,6 +576,51 @@ def recover_read_tasks(text, intents, parameters):
     ):
         tasks.add("diagnose")
     return tasks
+
+
+def ambiguous_fault(text, previous=()):
+    normalized = _normalize(text)
+    if "diagnose" in previous or diagnosis_requested(normalized) or (
+        "packs" in previous and re.fullmatch(r"(?:у меня\s+)?ничего\s+не\s+работает[?!.]*", normalized)
+    ):
+        return False
+    vague = (r"\b(?:не\s+(?:работа\w*|фурыч\w*|идет)|что-то\s+сломал\w*|вот так"
+             r"|что\s+(?:мне\s+)?делать|как\s+быть"
+             r"|если\s+(?:дело|причина|проблема)\s+в\s+[\w-]+\s+услуг\w*)\b")
+    topic = (rf"\b(?:{_INTERNET_UNITS}|вай[ -]?фай|wi[ -]?fi|сет[ьи]|связь|звонк\w*|смс|sms"
+             r"|сайт\w*|страниц\w*|браузер\w*|приложен\w*|мессенджер\w*|сим-карт\w*|номер\w*"
+             r"|тариф\w*|платеж\w*|списан\w*|пополнен\w*)\b")
+    return bool(_has(vague, normalized) and not _has(topic, normalized))
+
+
+def conditional_network_check(text):
+    normalized = _normalize(text)
+    if not _has(r"\b(?:каку\w*|что)\b[^.!?]{0,24}\bнастрой\w*\b|\bкак\s+настро\w*\b", normalized):
+        return False
+    if not _has(r"\b(?:мобильн\w*\s+сет\w*|мобильн\w*\s+данн\w*|apn|интернет\w*)\b", normalized):
+        return False
+    return _has(
+        r"\bесли\b[^,.!?]{0,55}\b(?:тариф\w*|профил\w*|счет\w*|номер\w*)\b[^,.!?]{0,32}"
+        r"\b(?:в порядке|все хорош\w*|все нормально|нет ограничен\w*|работает нормально)\b",
+        normalized,
+    )
+
+
+def service_cause_check(text):
+    normalized = _normalize(text)
+    cause = r"\b(?:дело|причина|проблема)\b[^.!?]{0,30}\b(?:услуг\w*|опци\w*)\b"
+    inquiry = r"\b(?:проверь\w*|скажи\w*|назови\w*|покажи\w*)\b[^.!?]{0,30}\b(?:названи\w*|какая|какую|ее|его)\b"
+    return _has(cause, normalized) and _has(inquiry, normalized)
+
+
+def asks_for_connection_cause(text):
+    normalized = _normalize(text)
+    return _has(
+        r"\b(?:что|какое\s+ограничен\w*|какая\s+услуг\w*)\b[^,.!?]{0,40}"
+        r"\b(?:меша\w*|блокиру\w*|ограничива\w*)\b[^,.!?]{0,40}"
+        r"\b(?:мобильн\w*\s+(?:связ\w*|сет\w*|интернет\w*|данн\w*)|интернет\w*)\b",
+        normalized,
+    )
 
 
 def _follow_up(text: str, previous: tuple[str, ...]) -> tuple[str, str]:
@@ -610,6 +697,13 @@ def _classify(message: str, previous: tuple[str, ...], *, broad: bool) -> dict:
         intents.insert(0, "diagnose")
     if payment_lookup(text) and "refund" not in intents:
         intents.append("payments")
+    refund_decision = refund_requested(message, previous)
+    if refund_decision is False:
+        intents = [intent for intent in intents if intent != "refund"]
+    if refund_decision is True:
+        intents.append("refund")
+    elif billing_read_requested(text):
+        intents.append("charges")
     if _has(_HUMAN_HELP, text) and handoff_grounded(text, previous, "operator"):
         intents.append("operator")
     if not intents:
@@ -707,6 +801,10 @@ def grounded_parameters(payload, message):
     if not isinstance(raw, dict):
         return parameters
     aliases = {"internet": "data", "calls": "minutes", "date": "period", "service": "target"}
+    # Older providers sometimes flatten fields. Interpret them only with one possible owner.
+    parameter_intents = [intent for intent in payload["intents"] if intent in READ_PARAMETERS]
+    if len(parameter_intents) == 1 and raw and all(isinstance(value, str) for value in raw.values()):
+        raw = {parameter_intents[0]: raw}
     for intent, fields in raw.items():
         if intent not in READ_PARAMETERS or not isinstance(fields, dict):
             continue
@@ -814,6 +912,8 @@ class ModelRouter:
         return (None if error else payload), call
 
     async def route(self, message: str, previous: tuple[str, ...] = ()) -> Route:
+        if number_block_requested(message):
+            return Route(("number_block",), False, "", "rules", (), 0)
         calls = []
         retries = 0
         payload = None
@@ -846,6 +946,9 @@ class ModelRouter:
             source = "fallback"
         intents = list(payload["intents"])
         parameters = grounded_parameters(payload, message)
+        if model_plan is not None and payload is not model_plan:
+            for intent, fields in grounded_parameters(model_plan, message).items():
+                parameters.setdefault(intent, fields)
         services = list(dict.fromkeys((intent, fragment) for intent, fragment in payload["services"]))
         for action, clause in _explicit_service_queries(message):
             if not any(verb == action and fragment in clause for verb, fragment in services):
@@ -886,6 +989,9 @@ class ModelRouter:
             intents = ["diagnose", *(intent for intent in intents if intent not in incidental | {"diagnose"})]
             if balance_requested and "balance" not in intents:
                 intents.append("balance")
+        refund_decision = refund_requested(message, previous)
+        if refund_decision is False or ("refund" in intents and not handoff_grounded(message, previous, "refund")):
+            intents = [intent for intent in intents if intent != "refund"]
         if "refund" not in intents and handoff_grounded(message, previous, "refund"):
             intents = [intent for intent in intents if intent not in {"clarify", "operator"}]
             intents.append("refund")
@@ -906,6 +1012,28 @@ class ModelRouter:
                 incidental.add("operator")
             intents = [intent for intent in intents if intent not in incidental]
             intents.append("payments")
+        incoming_only = incoming_history_only(message)
+        if incoming_only:
+            intents = [intent for intent in intents if intent != "charges"]
+        if not incoming_only and billing_read_requested(message) and "refund" not in intents:
+            incidental = {"payments", "operator", "diagnose", "balance", "tariff", "packs"}
+            if payment_problem(normalized) or payment_lookup(normalized):
+                incidental.discard("payments")
+            if handoff_grounded(message, previous, "operator") or "payments" not in incidental:
+                incidental.discard("operator")
+            if diagnostic_status is True:
+                incidental.discard("diagnose")
+            for label, pattern in {
+                "balance": _BALANCE_REQUEST,
+                "tariff": r"\b(?:какой|названи\w*|как называется)\b[^.!?]{0,24}\bтариф\w*\b",
+                "packs": r"\b(?:сколько|остал\w*)\b[^.!?]{0,40}\b" + _UNITS + r"\b",
+            }.items():
+                if label in requested_fields or any(_has(pattern, clause) for clause in clauses):
+                    incidental.discard(label)
+            intents = [intent for intent in intents if intent not in incidental]
+            if "charges" not in intents:
+                intents = [intent for intent in intents if intent != "clarify"]
+                intents.append("charges")
         if _has(_HUMAN_HELP, normalized) and handoff_grounded(message, previous, "operator"):
             intents = [intent for intent in intents if intent not in {"clarify", "off_topic"}]
             intents.append("operator")
@@ -922,6 +1050,26 @@ class ModelRouter:
         if service_changes_declined(message):
             intents = [intent for intent in intents if intent not in ACTION_INTENTS]
             services = []
+        if catalog_options_requested(message) and not ACTION_INTENTS.intersection(intents):
+            intents = [intent for intent in intents if intent not in {"clarify", "off_topic"}]
+            intents.append("service_options")
+        if refund_decision is True and "refund" in intents:
+            intents = [intent for intent in intents if intent not in {"balance", "charges", "payments", "packs", "clarify"}
+                       or intent in requested_fields or (intent == "charges" and billing_read_requested(message))]
+        intents = [intent for intent in intents if intent != "number_block"]
+        if ambiguous_fault(message, previous) and (not intents or set(intents) <= {"diagnose", "kb", "operator", "clarify"}):
+            if not handoff_grounded(message, previous, "operator"):
+                intents = ["clarify"]
+        if intents == ["operator"] and not handoff_grounded(message, previous, "operator"):
+            intents = ["clarify"]
+        if conditional_network_check(message):
+            settings_only = payload["kb_query"] in {"", "настройки APN режим модема"}
+            incidental = {"tariff", "clarify"} | ({"kb"} if settings_only else set())
+            intents = ["diagnose", *(intent for intent in intents if intent not in incidental | {"diagnose"})]
+        elif asks_for_connection_cause(message):
+            intents = ["diagnose", *(intent for intent in intents if intent not in {"clarify", "diagnose"})]
+        elif service_cause_check(message):
+            intents = ["diagnose", *(intent for intent in intents if intent not in {"clarify", "diagnose"})]
         operation_date, amount = (None, None)
         if requested_fields:
             if model_plan is None:
@@ -929,6 +1077,9 @@ class ModelRouter:
             intents.extend(sorted(requested_fields - set(intents)))
         if {"charges", "refund"} & set(intents):
             operation_date, amount = _charge_parameters(message, previous)
+            parsed_amount = debit_query(message, refund="refund" in intents and "charges" not in intents).amount
+            if parsed_amount is not None:
+                amount = parsed_amount
         return Route(
             tuple(dict.fromkeys(intents or ["clarify"])), _yesterday(normalized), services[0][1] if services else "",
             source, tuple(calls), retries, tuple(services), grounded_kb_topic(payload["kb_query"], message), operation_date, amount,

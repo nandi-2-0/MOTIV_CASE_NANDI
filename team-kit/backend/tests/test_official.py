@@ -495,6 +495,19 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()["results"], [])
         self.assertIsNone(self.app.state.stand.knowledge.search("настройка модема TS-UM9999", "свердловская область"))
 
+    async def test_tethering_does_not_render_unrelated_upstream_help(self):
+        self.app.state.stand.knowledge = KnowledgeExtension()
+        self.expected_kb_q = "Как я могу настроить телефон в качестве модема?"
+        self.kb_results = [{"title": "Две SIM", "text": "Сведения о двух SIM и радиомодуле."}]
+        headers = await login(self.client, "9000000001")
+        query = "Как раздать мобильный интернет на ноутбук с телефона?"
+        response = await self.client.post("/chat", headers=headers, json={"message": query})
+        answer = decode_events(response)[1]["text"]
+        self.assertIn("Режим модема", answer)
+        self.assertIn("Справка Android", answer)
+        self.assertNotIn("радиомодуле", answer)
+        self.assertEqual(self.app.state.metrics[-1]["reads"], ["kb/search"])
+
     async def test_graph_alias_and_related_source_reach_chat(self):
         self.app.state.stand.knowledge = KnowledgeExtension()
         self.expected_kb_q = "Как я могу настроить телефон в качестве модема?"

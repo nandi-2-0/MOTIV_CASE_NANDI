@@ -35,6 +35,8 @@ class Session:
     shown_operations: tuple[Operation, ...] = ()
     diagnostic_step: str = ""
     support_facts: dict[str, str] = field(default_factory=dict)
+    unresolved_turns: int = 0
+    pending_request: str = ""
     revision: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     proposals: dict = field(default_factory=dict)
@@ -140,6 +142,8 @@ class DemoStand(Sessions):
                 session.shown_operations = ()
                 session.diagnostic_step = ""
                 session.support_facts.clear()
+                session.unresolved_turns = 0
+                session.pending_request = ""
                 session.revision += 1
 
 

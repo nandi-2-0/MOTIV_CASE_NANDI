@@ -33,6 +33,11 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
                         "packs": {"data": "гигабайты", "minutes": "звонки", "irrelevant": "СМС"},
                     },
                 })
+            if "удержали" in user["message"]:
+                return mocked_response({
+                    **classification("charges"),
+                    "parameters": {"amount": "2,25 ₽", "target": "удержали 2,25 ₽"},
+                })
             return mocked_response({
                 **classification("charges"), "parameters": {"charges": {"target": "вымышленная услуга"}},
             })
@@ -53,6 +58,23 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
 
             events = decode_events(await client.post("/chat", headers=headers, json={"message": "Посмотри мои расходы"}))
             self.assertIn("По какой услуге или категории", events[1]["text"])
+            events = decode_events(await client.post("/chat", headers=headers, json={
+                "message": "Объясни, почему удержали 2,25 ₽."
+            }))
+            self.assertIn("Звонок, 2,25 ₽", events[1]["text"])
+            self.assertNotIn("Музыка без границ", events[1]["text"])
+
+    async def test_vague_request_does_not_trigger_model_guessed_diagnosis(self):
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
+            lambda request: mocked_response(classification("diagnose"))
+        ))
+        app = create_app(demo=True, trial=trial)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
+            headers = await login(client, "9000000008")
+            response = await client.post("/chat", headers=headers, json={"message": "С утра ещё было, а теперь нет. Что мне делать?"})
+            events = decode_events(response)
+            self.assertIn("Что именно не работает", events[1]["text"])
+            self.assertEqual(app.state.metrics[-1]["reads"], [])
 
     async def test_human_handoff_does_not_repeat_confirmation_from_an_ungrounded_refund(self):
         trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(

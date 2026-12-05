@@ -22,6 +22,18 @@ class TimedOutProvider(OfflineStrong):
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_incoming_only_history_ignores_excluded_debits(self):
+        router = ModelRouter()
+        route = await router.route("Покажи за вчера только поступления на счёт, без списаний.")
+        self.assertEqual(route.intents, ("payments",))
+
+    async def test_connection_cause_and_remaining_data_are_grounded_locally(self):
+        router = ModelRouter()
+        outage = await router.route("Что блокирует мобильные данные на моём телефоне?")
+        allowance = await router.route("Я уже починил браузер. Теперь интересуют оставшиеся гигабайты.")
+        self.assertIn("diagnose", outage.intents)
+        self.assertEqual(allowance.intents, ("packs",))
+
     async def test_diagnosis_keeps_only_explicit_balance_requests(self):
         cases = {
             "Блять какого хуя у всех интернет работает а у меня нет, бабки на балансе вроде есть": ("diagnose",),
