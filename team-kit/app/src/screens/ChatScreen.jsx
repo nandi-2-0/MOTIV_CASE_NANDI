@@ -9,6 +9,7 @@ import FoxJumping from '../components/FoxJumping';
 import ServiceSheet from '../components/ServiceSheet';
 import TopUpSheet from '../components/TopUpSheet';
 import VoiceRecordingBar from '../components/VoiceRecordingBar';
+import MessageText from '../components/MessageText';
 
 // label — что видно на чипе; text — что подставляется в поле (сейчас совпадает)
 const SUGGESTED = [
@@ -49,26 +50,6 @@ function mapAppealMessages(messages) {
       error: m.kind === 'error',
     }));
 }
-
-// **жирный** и [текст](https://…) без HTML-инъекций
-function renderInline(text, keyBase) {
-  const nodes = [];
-  const re = /\*\*(.+?)\*\*|`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
-  let last = 0; let m; let i = 0;
-  while ((m = re.exec(text)) !== null) {
-    if (m.index > last) nodes.push(text.slice(last, m.index));
-    if (m[1] !== undefined) nodes.push(<strong key={`${keyBase}-${i}`}>{m[1]}</strong>);
-    else if (m[2] !== undefined) nodes.push(<code key={`${keyBase}-${i}`}>{m[2]}</code>);
-    else {
-      const url = withToken(m[4]);
-      nodes.push(url ? <a key={`${keyBase}-${i}`} href={url} target="_blank" rel="noopener noreferrer">{m[3]}</a> : m[3]);
-    }
-    last = re.lastIndex; i++;
-  }
-  if (last < text.length) nodes.push(text.slice(last));
-  return nodes;
-}
-const formatText = (t) => String(t || '').split('\n').map((line, i) => <p key={i}>{renderInline(line, i)}</p>);
 
 // Текст сообщения для истории, которую получает агент.
 const asHistoryText = (m) => m.text
@@ -357,10 +338,6 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   const onButton = (b) => {
     if (closing.current || closeState) return;
     if (b.kind === 'reply') sendMessage(b.text || b.label);
-    else if (b.kind === 'link' && b.url) {
-      const url = withToken(b.url);
-      if (url) window.open(url, '_blank', 'noopener,noreferrer');
-    }
     else if (b.kind === 'topup') setTopUp(b);
     else if (b.kind === 'service') setSheet(b);
     else if (b.kind === 'handoff' && persona !== 'operator') offerHandoff(b);
@@ -461,6 +438,11 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
         {messages.map((m) => {
           if (m.steps) return null;
           const isUser = m.role === 'user';
+          const actions = (m.buttons || []).flatMap((button) => {
+            if (button.kind !== 'link') return [button];
+            const href = withToken(button.url);
+            return href ? [{ ...button, href }] : [];
+          });
           return (
             <React.Fragment key={m.id}>
               <div className={'msg ' + (isUser ? 'out' : 'in') + (m.error ? ' err' : '') + (m.system ? ' sys' : '')}>
@@ -473,15 +455,21 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
                   </div>
                 ) : m.actionFeedback ? (
                   <ActionFeedback state={m.actionFeedback.state}>{m.actionFeedback.text}</ActionFeedback>
-                ) : formatText(m.text)}
-                {m.buttons && m.buttons.length > 0 && (
+                ) : <MessageText text={m.text} />}
+                {actions.length > 0 && (
                   <div className="msg-actions-row">
-                    {m.buttons.map((b, i) => (
-                      <button key={i} className={'msg-action-btn' + (i > 0 ? ' secondary' : '')}
-                        disabled={(busy || handoffPending) && b.kind !== 'link'} onClick={() => onButton(b)}>
-                        {b.label}
-                      </button>
-                    ))}
+                    {actions.map((b, i) => {
+                      const className = 'msg-action-btn' + (i > 0 ? ' secondary' : '');
+                      return b.kind === 'link' ? (
+                        <a key={i} className={className} href={b.href} target="_blank" rel="noopener noreferrer">
+                          {b.label}
+                        </a>
+                      ) : (
+                        <button key={i} className={className} disabled={busy || handoffPending} onClick={() => onButton(b)}>
+                          {b.label}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
                 <span className="t">{m.time}</span>
