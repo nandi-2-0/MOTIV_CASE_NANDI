@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useSyncExternalStore } from 'react';
+import ActionFeedback, { rejected } from '../components/ActionFeedback';
+import useActionScope from '../components/useActionScope';
 import useDictation from '../useDictation';
 import { runAgent } from '../agent';
 import { closeAppeal, getSessionIdentity, getToken, handoff, resumeAppealChat, subscribeSession, withToken } from '../stand';
@@ -89,6 +91,10 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   const [sheet, setSheet] = useState(null);         // кнопка услуги, для которой открыт диалог подтверждения
   const [copiedId, setCopiedId] = useState(null);
   const [followups, setFollowups] = useState(null);
+  const [handoffOffer, setHandoffOffer] = useState(null);
+  const [handoffPending, setHandoffPending] = useState(false);
+  const actionScope = useActionScope();
+  const actionEpoch = useRef(0);
   const sessionIdentity = useSyncExternalStore(subscribeSession, getSessionIdentity);
   const followupTurn = useRef(0);
   const messagesRef = useRef(messages);
@@ -106,7 +112,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   useLayoutEffect(() => {
     const body = chatBodyRef.current;
     body.scrollTop = body.scrollHeight;
-  }, [messages, waiting, followups]);
+  }, [messages, waiting, followups, handoffOffer, handoffPending]);
 
   const push = (m) => {
     const id = nid();
@@ -142,22 +148,64 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
     focusDraftEnd(next);
   }, [focusDraftEnd]);
 
-  const doHandoff = async (ev) => {
+  const publishActionResult = (result, nextQuestion) => {
+    followupTurn.current += 1;
+    const answerId = push({ role: 'assistant', system: true, actionFeedback: result });
+    setFollowups(nextQuestion ? {
+      identity: getSessionIdentity(), answerId, questions: [nextQuestion],
+    } : null);
+  };
+
+  const offerHandoff = useCallback((event) => {
+    if (!actionScope.current() || actionScope.pending()) return;
     followupTurn.current += 1;
     setFollowups(null);
-    const question = ev.question || messagesRef.current.find((m) => m.role === 'user')?.text || '';
+    setHandoffOffer({ event, identity: getSessionIdentity() });
+  }, [actionScope]);
+
+  const cancelHandoff = () => {
+    if (!actionScope.current() || actionScope.pending()) return;
+    setHandoffOffer(null);
+    publishActionResult({ state: 'cancelled', text: 'Обращение оператору не отправлено.' });
+  };
+
+  const confirmHandoff = async () => {
+    if (!handoffOffer || handoffOffer.identity !== getSessionIdentity() || !actionScope.begin()) return;
+    const epoch = actionEpoch.current;
+    const current = () => actionScope.current() && epoch === actionEpoch.current;
+    const { event } = handoffOffer;
+    const question = event.question || [...messagesRef.current].reverse().find((m) => m.role === 'user')?.text || '';
+    setHandoffPending(true);
     try {
-      const r = await handoff({ summary: ev.summary || '', question, checked: ev.checked || null, intent: ev.intent || null });
-      setPersona('operator');
-      push({ role: 'assistant', system: true, text: `${r.message} Номер обращения: **${r.ticket_id}**.` });
-    } catch (e) {
-      push({ role: 'assistant', error: true, text: `Не удалось передать оператору: ${e.message}` });
+      const result = await handoff({ summary: event.summary || '', question, checked: event.checked || null, intent: event.intent || null });
+      if (!current()) return;
+      const ticket = result.ticket_id;
+      if ((typeof ticket === 'string' && ticket.trim()) || (Number.isSafeInteger(ticket) && ticket > 0)) {
+        setPersona('operator');
+        publishActionResult({ state: 'success', text: `Обращение передано оператору. Номер обращения: ${ticket}.` },
+          'Как проверить статус обращения?');
+        onProfileChanged?.();
+      } else {
+        publishActionResult({ state: 'uncertain', text: 'Стенд не вернул номер обращения. Проверьте историю перед повторной передачей.' });
+      }
+    } catch (error) {
+      if (!current()) return;
+      publishActionResult(rejected(error)
+        ? { state: 'error', text: error.message }
+        : { state: 'uncertain', text: 'Не удалось подтвердить передачу. Проверьте историю перед повторной попыткой.' });
+    } finally {
+      actionScope.end();
+      if (current()) {
+        setHandoffOffer(null);
+        setHandoffPending(false);
+      }
     }
   };
 
   const sendMessage = useCallback(async (raw) => {
     const text = (raw !== undefined ? raw : draftRef.current).trim();
-    if (!text || busy || listening) return;
+    if (!text || busy || listening || actionScope.pending()) return;
+    setHandoffOffer(null);
     const turn = ++followupTurn.current;
     setFollowups(null);
     setDraftMessage('');
@@ -199,7 +247,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
         } else if (ev.type === 'card') {
           answerId = push({ role: 'assistant', card: { title: ev.title, rows: ev.rows || [] }, buttons: ev.buttons });
         } else if (ev.type === 'handoff') {
-          await doHandoff(ev);
+          offerHandoff(ev);
         } else if (ev.type === 'error') {
           completed = false;
           push({ role: 'assistant', error: true, text: ev.text });
@@ -215,7 +263,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
       setWaiting(false);
       setBusy(false);
     }
-  }, [busy, listening, persona]);
+  }, [busy, listening, persona, actionScope, offerHandoff]);
 
   // seed с Поддержки / главной — только prefill, без автоотправки
   useEffect(() => {
@@ -291,19 +339,14 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
     }
     else if (b.kind === 'topup') setTopUp(b);
     else if (b.kind === 'service') setSheet(b);
-    else if (b.kind === 'handoff') doHandoff(b);
+    else if (b.kind === 'handoff' && persona !== 'operator') offerHandoff(b);
   };
 
-  const onServiceDone = async (r, action) => {
-    const token = getToken();
-    const serviceId = Number(sheet.service_id);
-    setSheet(null);
-    const updated = await onProfileChanged?.();
-    if (getToken() !== token) return;
-    const service = updated?.available_services?.find(item => Number(item.id) === serviceId);
-    const verified = r?.ok && service?.is_active === (action === 'activate');
-    push({ role: 'assistant', system: true, text: verified ? r.message :
-      'Изменение услуги пока не подтверждено свежими данными профиля.' });
+  const finishSheet = (setOpen, result, nextQuestion) => {
+    if (!actionScope.current()) return;
+    setOpen(null);
+    if (!result) return;
+    publishActionResult(result, nextQuestion);
   };
 
   const copy = (m) => {
@@ -318,6 +361,11 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   };
 
   const clear = () => {
+    actionEpoch.current += 1;
+    setHandoffOffer(null);
+    setHandoffPending(false);
+    setTopUp(null);
+    setSheet(null);
     followupTurn.current += 1;
     setFollowups(null);
     stopVoice();
@@ -328,6 +376,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   };
 
   const leave = () => {
+    actionScope.close();
     stopVoice();
     finishAppeal();
     onBack();
@@ -378,12 +427,14 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
                       <div key={i} className="kv-row"><span>{r.label}</span><b>{r.value}</b></div>
                     ))}
                   </div>
+                ) : m.actionFeedback ? (
+                  <ActionFeedback state={m.actionFeedback.state}>{m.actionFeedback.text}</ActionFeedback>
                 ) : formatText(m.text)}
                 {m.buttons && m.buttons.length > 0 && (
                   <div className="msg-actions-row">
                     {m.buttons.map((b, i) => (
                       <button key={i} className={'msg-action-btn' + (i > 0 ? ' secondary' : '')}
-                        disabled={busy && b.kind !== 'link'} onClick={() => onButton(b)}>
+                        disabled={(busy || handoffPending) && b.kind !== 'link'} onClick={() => onButton(b)}>
                         {b.label}
                       </button>
                     ))}
@@ -413,6 +464,21 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
           );
         })}
 
+        {handoffOffer?.identity === sessionIdentity && (
+          <div className="msg in">
+            {handoffPending ? (
+              <ActionFeedback state="pending">Передаём обращение оператору…</ActionFeedback>
+            ) : (
+              <>
+                Передать обращение оператору?
+                <div className="msg-actions-row">
+                  <button type="button" className="msg-action-btn" onClick={confirmHandoff}>Передать оператору</button>
+                  <button type="button" className="msg-action-btn secondary" onClick={cancelHandoff}>Отмена</button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
         {waiting && <FoxJumping />}
       </div>
 
@@ -445,15 +511,19 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
               </svg>
             </button>
           )}
-          <button className="send-btn" disabled={!draftMessage.trim() || busy} onClick={() => sendMessage()} aria-label="Отправить">
+          <button className="send-btn" disabled={!draftMessage.trim() || busy || handoffPending} onClick={() => sendMessage()} aria-label="Отправить">
             <IconSend />
           </button>
         </div>
       )}
 
-      {topUp && <TopUpSheet amount={topUp.amount} onClose={() => setTopUp(null)}
-        onDone={() => { setTopUp(null); push({ role: 'assistant', system: true, text: 'Зачисление по этой ссылке подтверждено.' }); onProfileChanged?.(); }} />}
-      {sheet && <ServiceSheet button={sheet} onDone={onServiceDone} onClose={() => setSheet(null)} />}
+      {topUp && <TopUpSheet amount={topUp.amount} onConfirmed={onProfileChanged}
+        onClose={(result) => finishSheet(setTopUp, result)}
+        onDone={() => finishSheet(setTopUp, { state: 'success', text: 'Зачисление по этой ссылке подтверждено.' },
+          'Какой у меня баланс?')} />}
+      {sheet && <ServiceSheet button={sheet} onConfirmed={onProfileChanged}
+        onClose={(result) => finishSheet(setSheet, result)}
+        onDone={(result) => finishSheet(setSheet, result, 'Какие услуги подключены к моему номеру?')} />}
     </>
   );
 }
