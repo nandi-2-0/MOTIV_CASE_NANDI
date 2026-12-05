@@ -30,6 +30,10 @@ jobs:
           persist-credentials: false
       - name: Собрать демо
         run: docker compose build
+      - name: Запустить PostgreSQL для тестов
+        run: |
+          docker compose up -d --wait --wait-timeout 60 db
+          docker compose run --rm --no-deps agent alembic -c backend/alembic.ini upgrade head
       - name: Проверить контракт и защиту
         run: |
           docker compose run --rm --no-deps -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s backend/tests -q
