@@ -19,7 +19,7 @@ const SOON_DAYS = 3;
 const ACCENT = '#f37021';
 const SEARCH_DEBOUNCE_MS = 280;
 const SEARCH_MIN_LEN = 2;
-const SEARCH_LIMIT = 8;
+const SEARCH_LIMIT = 5; // стенд/official_read: limit только 1…5
 
 export const SUPPORT_QUERIES = {
   services: 'Какие услуги подключены к моему номеру?',
