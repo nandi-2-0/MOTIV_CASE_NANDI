@@ -100,14 +100,16 @@ class AppealsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resume.status_code, 200)
         events = decode_events(resume)
         self.assertTrue(any(e["type"] == "message" for e in events), events)
+        self.assertFalse(any("followups" in event for event in events))
 
         detail = await self.client.get(f"/appeals/{appeal_id}", headers=headers)
         self.assertEqual(detail.json()["status"], "open")
 
-        await self.client.post(
+        fresh = await self.client.post(
             "/chat", headers=headers,
             json={"message": "А тариф какой?", "history": []},
         )
+        self.assertIn("followups", decode_events(fresh)[-1])
         again = await self.client.get("/appeals", headers=headers)
         self.assertEqual(len(again.json()["results"]), 1)
         self.assertEqual(again.json()["results"][0]["id"], appeal_id)

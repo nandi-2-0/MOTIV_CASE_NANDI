@@ -1,73 +1,108 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 
+const RESTART_DELAY = 350;
+const FINISH_TIMEOUT = 1500;
+
+function release(session) {
+  if (!session) return;
+  window.clearTimeout(session.restartTimer);
+  window.clearTimeout(session.finishTimer);
+  try { session.recognition?.abort(); } catch (_) { /* уже завершено */ }
+}
+
 export default function useDictation(onTranscript) {
   const [listening, setListening] = useState(false);
+  const [finishing, setFinishing] = useState(false);
   const [voiceError, setVoiceError] = useState('');
-  const recognitionRef = useRef(null);
+  const sessionRef = useRef(null);
+  const transcriptRef = useRef(onTranscript);
+  transcriptRef.current = onTranscript;
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-
   const supported = Boolean(SpeechRecognition && window.isSecureContext);
+
   const stopVoice = useCallback(() => {
-    const recognition = recognitionRef.current;
-    recognitionRef.current = null;
-    if (recognition) {
-      recognition.onend = null;
-      recognition.abort();
-    }
+    const session = sessionRef.current;
+    sessionRef.current = null;
+    release(session);
     setListening(false);
+    setFinishing(false);
     setVoiceError('');
-  }, []);
-  useEffect(() => () => {
-    const recognition = recognitionRef.current;
-    recognitionRef.current = null;
-    recognition?.abort();
   }, []);
 
-  const toggleVoice = () => {
-    if (recognitionRef.current) {
-      recognitionRef.current.stop();
-      return;
-    }
-    if (!supported) {
-      setVoiceError(window.isSecureContext
-        ? 'Этот браузер не поддерживает диктовку. Попробуйте Chrome или введите запрос вручную.'
-        : 'Для микрофона откройте страницу по HTTPS или через localhost.');
-      return;
-    }
-    let recognition;
-    try {
-      recognition = new SpeechRecognition();
-    } catch {
-      setVoiceError('Не удалось запустить микрофон.');
-      return;
-    }
-    recognition.lang = 'ru-RU';
-    recognitionRef.current = recognition;
-    setVoiceError('');
-    recognition.onresult = (event) => {
-      if (recognitionRef.current !== recognition) return;
-      const transcript = event.results[event.resultIndex][0].transcript.trim();
-      if (transcript) onTranscript(transcript);
-    };
-    recognition.onerror = ({ error }) => {
-      if (recognitionRef.current !== recognition) return;
-      setVoiceError(error === 'not-allowed' || error === 'service-not-allowed'
-        ? 'Разрешите доступ к микрофону в браузере.'
-        : 'Не удалось распознать речь. Попробуйте ещё раз.');
-    };
-    recognition.onend = () => {
-      if (recognitionRef.current !== recognition) return;
-      recognitionRef.current = null;
-      setListening(false);
-    };
-    try {
-      recognition.start();
-      setListening(true);
-    } catch {
-      recognitionRef.current = null;
-      setVoiceError('Не удалось запустить микрофон.');
-    }
+  useEffect(() => () => {
+    const session = sessionRef.current;
+    sessionRef.current = null;
+    release(session);
+  }, []);
+
+  const finish = (session, error = '') => {
+    if (sessionRef.current !== session) return;
+    sessionRef.current = null;
+    release(session);
+    const transcript = session.parts.join(' ');
+    if (transcript) transcriptRef.current(transcript);
+    setListening(false);
+    setFinishing(false);
+    setVoiceError(error);
   };
 
-  return { supported, listening, voiceError, stopVoice, toggleVoice };
+  const startVoice = () => {
+    if (!supported || sessionRef.current) return;
+    const session = { parts: [], recognition: null, stopping: false };
+    sessionRef.current = session;
+    setListening(true);
+    setVoiceError('');
+
+    const startSegment = () => {
+      if (sessionRef.current !== session || session.stopping) return;
+      try {
+        const recognition = new SpeechRecognition();
+        recognition.lang = 'ru-RU';
+        recognition.continuous = true;
+        session.recognition = recognition;
+        const isCurrent = () => sessionRef.current === session && session.recognition === recognition;
+
+        recognition.onresult = (event) => {
+          if (!isCurrent()) return;
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const result = event.results[i];
+            const text = result[0]?.transcript.trim();
+            if (result.isFinal && text) session.parts.push(text);
+          }
+        };
+        recognition.onerror = ({ error }) => {
+          if (!isCurrent() || error === 'no-speech') return;
+          if (session.stopping) finish(session);
+          else finish(session, error === 'not-allowed' || error === 'service-not-allowed'
+            ? 'Разрешите доступ к микрофону в браузере.'
+            : 'Диктовка прервалась. Проверьте микрофон и попробуйте ещё раз.');
+        };
+        recognition.onend = () => {
+          if (!isCurrent()) return;
+          session.recognition = null;
+          if (session.stopping) finish(session);
+          else session.restartTimer = window.setTimeout(startSegment, RESTART_DELAY);
+        };
+        recognition.start();
+      } catch {
+        finish(session, 'Не удалось запустить микрофон.');
+      }
+    };
+    startSegment();
+  };
+
+  const finishVoice = () => {
+    const session = sessionRef.current;
+    if (!session || session.stopping) return;
+    session.stopping = true;
+    if (!session.recognition) {
+      finish(session);
+      return;
+    }
+    setFinishing(true);
+    session.finishTimer = window.setTimeout(() => finish(session), FINISH_TIMEOUT);
+    try { session.recognition.stop(); } catch (_) { finish(session); }
+  };
+
+  return { supported, listening, finishing, voiceError, startVoice, finishVoice, stopVoice };
 }
