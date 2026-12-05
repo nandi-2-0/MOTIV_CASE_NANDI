@@ -14,7 +14,6 @@ import {
   FiChevronRight,
 } from 'react-icons/fi';
 import { searchKb } from '../stand';
-import { OFFICE_COUNT } from '../offices';
 
 const SOON_DAYS = 3;
 const ACCENT = '#f37021';
@@ -559,7 +558,7 @@ export default function SupportScreen({ profile, onOpenChat, onOpenAppeals, onOp
             </div>
             <div>
               <div className="row-tt">Офисы на карте</div>
-              <div className="row-sub">{OFFICE_COUNT} офисов: адрес, график и маршрут</div>
+              <div className="row-sub">Ближайший салон на карте</div>
             </div>
           </div>
 
