@@ -5,7 +5,7 @@ import AccountMenu from './components/AccountMenu';
 import TopUpSheet from './components/TopUpSheet';
 import HomeScreen from './screens/HomeScreen';
 import SupportScreen from './screens/SupportScreen';
-import AppealsScreen from './screens/AppealsScreen';
+import AppealsScreen, { EMPTY_APPEAL_SEARCH } from './screens/AppealsScreen';
 import AppealDetail from './screens/AppealDetail';
 import ChatScreen from './screens/ChatScreen';
 import LoginScreen from './screens/LoginScreen';
@@ -20,7 +20,9 @@ export default function App() {
   const [prev, setPrev] = useState('home');
   const [seed, setSeed] = useState(null);
   const [resumeAppeal, setResumeAppeal] = useState(null);
-  const [appealId, setAppealId] = useState(null);
+  const [openedAppeal, setOpenedAppeal] = useState(null);
+  const [appealSearch, setAppealSearch] = useState(null);
+  const appealId = openedAppeal?.identity === sessionIdentity ? openedAppeal?.id : null;
   const [profile, setProfile] = useState(null);
   const [profileError, setProfileError] = useState('');
   const [hint, setHint] = useState(null);
@@ -53,11 +55,12 @@ export default function App() {
     setProfile(null);
     setHint(null);
     setHintDismissed(false);
+    setAppealSearch(null);
+    setOpenedAppeal(null);
     if (!sessionIdentity) {
       setMenu(false);
       setSeed(null);
       setResumeAppeal(null);
-      setAppealId(null);
       setTopUp(false);
       setScreen('home');
       return;
@@ -91,12 +94,12 @@ export default function App() {
     setPrev(from);
     setScreen('chat');
   };
-  const goAppeals = () => { setAppealId(null); setPrev('support'); setScreen('appeals'); };
-  const goAppeal = (id) => { setAppealId(id); setPrev('appeals'); setScreen('appeal'); };
+  const goAppeals = () => { setOpenedAppeal(null); setPrev('support'); setScreen('appeals'); };
+  const goAppeal = (id) => { setOpenedAppeal({ identity: sessionIdentity, id }); setPrev('appeals'); setScreen('appeal'); };
   const goResumeChat = (appeal) => {
     setSeed(null);
     setResumeAppeal(appeal);
-    setAppealId(null);
+    setOpenedAppeal(null);
     // Назад из продолженного чата — в список «Мои обращения», не в карточку.
     setPrev('appeals');
     setScreen('chat');
@@ -146,8 +149,11 @@ export default function App() {
               <TabBar active="support" onNavigate={setScreen} />
             </>
           )}
-          {authed && screen === 'appeals' && (
+          {authed && (screen === 'appeals' || (screen === 'appeal' && !appealId)) && (
             <AppealsScreen
+              sessionIdentity={sessionIdentity}
+              search={appealSearch?.identity === sessionIdentity ? appealSearch.value : EMPTY_APPEAL_SEARCH}
+              onSearchChange={(value) => setAppealSearch({ identity: sessionIdentity, value })}
               onBack={() => setScreen('support')}
               onOpenAppeal={goAppeal}
             />
@@ -155,7 +161,7 @@ export default function App() {
           {authed && screen === 'appeal' && appealId && (
             <AppealDetail
               appealId={appealId}
-              onBack={() => { setAppealId(null); setScreen('appeals'); }}
+              onBack={() => { setOpenedAppeal(null); setScreen('appeals'); }}
               onContinueChat={goResumeChat}
             />
           )}
