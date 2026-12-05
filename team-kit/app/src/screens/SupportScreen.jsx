@@ -138,7 +138,7 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
                   Не хватает {money(shortfall.need)} ₽ до списания по тарифу
                 </div>
                 <div className="sup-chip-foot">
-                  <button
+                  {onTopUp && <button
                     type="button"
                     className="sup-chip-btn"
                     onClick={(e) => {
@@ -147,7 +147,7 @@ export default function SupportScreen({ profile, onOpenChat, onTopUp, onSuggestC
                     }}
                   >
                     Пополнить
-                  </button>
+                  </button>}
                   <svg
                     className="sup-chip-wallet"
                     width="36"

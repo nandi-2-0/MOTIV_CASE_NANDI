@@ -62,7 +62,7 @@ export default function HomeScreen({ profile, error, hint, onHint, onOpenMenu, o
       <div className="card">
         <div className="bal-row">
           <div className={'bal-sum' + (balance < 0 ? ' neg' : '')}>{money(balance)} <span className="rub">₽</span></div>
-          <button className="btn-fill" type="button" onClick={onTopUp}>Пополнить</button>
+          {onTopUp && <button className="btn-fill" type="button" onClick={onTopUp}>Пополнить</button>}
         </div>
         <div className="bal-sub">
           Списание по тарифу {plan.nextChargeDate || '—'}{abon ? ` · ${money(abon)} ₽` : ''}

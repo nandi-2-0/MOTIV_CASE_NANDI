@@ -7,6 +7,7 @@ const RAW_URL = process.env.REACT_APP_STAND_URL;
 export const STAND_URL = (RAW_URL === undefined ? 'http://localhost:8080' : RAW_URL).replace(/\/$/, '');
 const KEY = 'motiv_stand_session';
 const DEMO = process.env.REACT_APP_MOTIV_DEMO === '1';
+export const READ_ONLY = process.env.REACT_APP_MOTIV_READ_ONLY === '1';
 
 // Ошибка стенда: { status, code, message } — тексты можно показывать абоненту.
 export class StandError extends Error {
@@ -56,7 +57,7 @@ async function tokenRequest(params) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      ...(DEMO ? { Authorization: 'Basic ' + btoa('demo:demo') } : {}),
+      ...(DEMO && !READ_ONLY ? { Authorization: 'Basic ' + btoa('demo:demo') } : {}),
     },
     body: new URLSearchParams(params).toString(),
   });
@@ -74,7 +75,7 @@ export async function login(msisdn, password) {
 export function logout() {
   const token = getToken();
   save(null);
-  if (DEMO && token) {
+  if ((DEMO || READ_ONLY) && token) {
     fetch(`${STAND_URL}/session/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
       .catch(() => {});
   }

@@ -12,19 +12,49 @@ concurrency:
   group: deploy-dynastyrtf
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy over SSH
-        uses: appleboy/ssh-action@v1.2.0
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          username: ${{ secrets.DEPLOY_USER }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
-          script_stop: true
-          script: |
-            set -euo pipefail
-            cd /opt/motiv/team-kit
-            export DEPLOY_REF=main
-            bash deploy/deploy.sh
+      - name: Deploy over verified SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST_FINGERPRINT: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+          MOTIV_STAND_ENV: ${{ secrets.MOTIV_STAND_ENV }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_HOST:?}" "${DEPLOY_USER:?}" "${DEPLOY_SSH_KEY:?}"
+          : "${DEPLOY_HOST_FINGERPRINT:?Missing trusted SSH host fingerprint}" "${MOTIV_STAND_ENV:?}"
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/key"
+          ssh-keyscan -T 10 -t ed25519 -- "$DEPLOY_HOST" > "$ssh_dir/known_hosts" 2>/dev/null
+          actual=$(ssh-keygen -lf "$ssh_dir/known_hosts" | awk 'NR == 1 {print $2} END {if (NR != 1) exit 1}')
+          [[ "$actual" == "$DEPLOY_HOST_FINGERPRINT" ]]
+          printf '%s' "$MOTIV_STAND_ENV" |
+            ssh -T -i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+              -l "$DEPLOY_USER" -- "$DEPLOY_HOST" '
+                set -eu
+                umask 077
+                cd /opt/motiv/team-kit
+                mkdir -p .secrets
+                tmp=$(mktemp .secrets/motiv_stand.XXXXXX)
+                trap "rm -f -- \"$tmp\"" EXIT
+                cat > "$tmp"
+                test -s "$tmp"
+                mv -f -- "$tmp" .secrets/motiv_stand.env
+                cd ..
+                git fetch origin main
+                script=$(git show origin/main:team-kit/deploy/deploy.sh)
+                cd team-kit/deploy
+                printf "%s\n" "$script" | DEPLOY_REF=main bash -s
+              '

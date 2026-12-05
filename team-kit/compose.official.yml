@@ -1,0 +1,19 @@
+services:
+  app:
+    build:
+      args:
+        MOTIV_READ_ONLY: "1"
+    ports: !override
+      - "127.0.0.1:3003:80"
+
+  agent:
+    ports: !reset []
+    environment:
+      MOTIV_DEMO: "0"
+      MOTIV_OFFICIAL_READ: "1"
+    secrets:
+      - motiv_stand
+
+secrets:
+  motiv_stand:
+    file: ./.secrets/motiv_stand.env

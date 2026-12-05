@@ -20,7 +20,9 @@ from .billing import IncompleteBilling, diagnose, parse_profile, rub
 from .demo import DemoStand, install, local_date
 from .deepseek import DeepSeekTrial
 from .gigachat import GigaChatTrial
-from .models import ModelRouter, direct_profile_route, direct_roaming_followup, handoff_grounded, service_changes_declined
+from .knowledge_extension import KnowledgeExtension
+from .models import ModelRouter, Route, direct_profile_route, direct_roaming_followup, handoff_grounded, service_changes_declined
+from .official import OfficialStand, install_official
 
 
 class ChatIn(BaseModel):
@@ -105,6 +107,8 @@ def operator(summary, question, profile, intent, checked=()):
 
 
 def service_button(stand, session, profile, service_id, action):
+    if stand.read_only:
+        return None
     service = profile.services.get(service_id)
     if not service or not service.allows(action):
         return None
@@ -252,12 +256,13 @@ async def read_stand(app, authorization, path, **params):
     # У агента есть только эти две операции, обе читающие.
     if path not in {"/profile", "/kb/search"}:
         raise ValueError("Недопустимый метод агента")
+    deadline = 8 if app.state.stand.read_only else 4.5
     async with httpx.AsyncClient(
-        transport=app.state.stand_transport, base_url="http://demo.local", timeout=4.5
+        transport=app.state.stand_transport, base_url="http://stand.local", timeout=deadline
     ) as client:
         try:
             response = await asyncio.wait_for(
-                client.get(path, params=params, headers={"Authorization": authorization}), timeout=4.5
+                client.get(path, params=params, headers={"Authorization": authorization}), timeout=deadline
             )
             response.raise_for_status()
             payload = response.json()
@@ -269,7 +274,7 @@ async def read_stand(app, authorization, path, **params):
 
 
 async def respond(app, session, revision, authorization, text, trace):
-    stand = app.state.demo
+    stand = app.state.stand
     router = app.state.router
     if protected(text, session.number) or stand.contains_credential(text):
         trace["outcomes"].append("blocked")
@@ -284,6 +289,15 @@ async def respond(app, session, revision, authorization, text, trace):
             intent for intent in session.previous if intent != "kb"
         )
         route = await router.route(text, previous)
+    supplemental_query = None
+    knowledge = getattr(stand, "knowledge", None)
+    if knowledge is not None and (
+        "kb" in route.intents or route.intents == ("clarify",)
+        or (route.intents == ("operator",) and not handoff_grounded(text, session.previous, "operator"))
+    ):
+        supplemental_query = knowledge.search(text, session.region, precise=True)
+        if supplemental_query and "kb" not in route.intents:
+            route = Route(("kb",), False, "", "rules", (), 0, kb_query=supplemental_query["title"])
     trace.update(intents=list(route.intents), route=route.source, retries=route.retries)
     trace["calls"].extend(asdict(call) for call in route.calls)
     intents = route.intents
@@ -324,7 +338,9 @@ async def respond(app, session, revision, authorization, text, trace):
                 if session.revision == revision:
                     session.last_charge_scope = scope
             elif intent in {"activate", "deactivate"}:
-                if service_declined:
+                if stand.read_only:
+                    events.append(message("В этом режиме можно проверить данные. Изменение услуг пока недоступно."))
+                elif service_declined:
                     events.append(message("Услуги оставлю без изменений."))
                 elif condition_feedback:
                     events.append(message(condition_feedback))
@@ -354,10 +370,20 @@ async def respond(app, session, revision, authorization, text, trace):
                 outcome = "handoff"
             elif intent == "kb":
                 query = route.kb_query or "настройки APN режим модема"
-                result = await read_stand(app, authorization, "/kb/search", q=query, limit=1)
+                query_to_stand = supplemental_query["title"] if supplemental_query else query
+                context = {"question": text} if knowledge is not None and len(text) <= 250 else {}
+                result = await read_stand(app, authorization, "/kb/search", q=query_to_stand, limit=1, **context)
                 articles = result.get("results", [])
-                if articles and articles[0].get("text"):
+                if articles and articles[0].get("source") == "website":
+                    article = articles[0]
+                    answer = article["text"] or "Нашёл справку по теме на сайте МОТИВ."
+                    events.append(message(f"{answer}\n\n[Источник: сайт МОТИВ]({article['url']})"))
+                elif articles and articles[0].get("text"):
                     answer = articles[0]["text"]
+                    if supplement := result.get("supplement"):
+                        if supplement.get("direct_match") and supplement.get("text"):
+                            answer += f"\n\nДополнение с сайта МОТИВ\n{supplement['text']}"
+                        answer += f"\n\n[Дополнительно: справка на сайте МОТИВ]({supplement['url']})"
                     if query == "роуминг" and re.search(r"\b(?:сколько|цен\w*|стои\w*|возьмут)\b", normalized(text)):
                         answer += " В доступной справке нет подтверждённой стоимости для вашей поездки."
                     events.append(message(answer))
@@ -396,20 +422,25 @@ async def respond(app, session, revision, authorization, text, trace):
     return events
 
 
-def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None, trial=None):
+def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None, trial=None, official=None):
+    if official is not None and (demo or trial is not None):
+        raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
     if trial is not None and (not demo or router is not None):
         raise ValueError("Живая модель доступна только в отдельном тесте с синтетическими профилями")
     app = FastAPI(title="Мотив · локальный агент")
-    app.state.demo = stand = DemoStand() if demo else None
+    app.state.demo = DemoStand() if demo else None
+    app.state.stand = stand = official if official is not None else app.state.demo
     app.state.router = ModelRouter(mode="strong", strong=trial, timeout=getattr(trial, "turn_timeout", 9)) if trial is not None else (
         router or ModelRouter(mode=model_mode)
     )
     app.state.metrics = []
-    app.state.stand_transport = httpx.ASGITransport(app=app) if demo else None
+    app.state.stand_transport = httpx.ASGITransport(app=app) if stand is not None else None
 
     @app.get("/health")
     async def health():
         result = {"ok": True, "demo": demo}
+        if official is not None:
+            result["stand"] = "official_read_only"
         if trial is not None:
             result[getattr(trial, "status_key", "deepseek_trial")] = trial.status()
             if app.state.metrics:
@@ -424,7 +455,7 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
 
     def checked_session(authorization):
         if stand is None:
-            raise HTTPException(503, "Локальное демо выключено")
+            raise HTTPException(503, "Стенд не настроен")
         session = stand.session(authorization)
         if session is None:
             raise HTTPException(401, "Требуется действующая сессия абонента")
@@ -454,6 +485,12 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                 events = [message(FALLBACK, [reply("Позвать оператора", "Позовите оператора")])]
             if stand.session(authorization) is not session or session.revision != revision:
                 events = [{"type": "error", "text": "Сессия изменилась. Отправьте запрос заново."}]
+            if stand.read_only:
+                for index, event in enumerate(events):
+                    if event["type"] == "handoff":
+                        events[index] = message(event["summary"] + " Передача оператору в этом режиме недоступна.")
+                    elif "buttons" in event:
+                        event["buttons"] = [button for button in event["buttons"] if button["kind"] == "reply"]
             trace["first_content_ms"] = (perf_counter() - start) * 1000
             for event in events:
                 yield encode(event)
@@ -472,6 +509,8 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
 
     if demo:
         install(app, stand)
+    if official is not None:
+        install_official(app, official)
     if static_dir:
         # Тот же клиент с префиксом /api можно запустить без Docker.
         @app.middleware("http")
@@ -487,8 +526,13 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
 def from_env():
     demo = os.getenv("MOTIV_DEMO") == "1"
     trial = None
+    official = None
     use_deepseek = os.getenv("MOTIV_DEEPSEEK_TEST") == "1"
     use_gigachat = os.getenv("MOTIV_GIGACHAT_TEST") == "1"
+    if os.getenv("MOTIV_OFFICIAL_READ") == "1":
+        if demo or use_deepseek or use_gigachat:
+            raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
+        official = OfficialStand.from_file("/run/secrets/motiv_stand", knowledge=KnowledgeExtension())
     if use_deepseek and use_gigachat:
         raise ValueError("Укажите одну модель для теста")
     if use_deepseek:
@@ -502,4 +546,4 @@ def from_env():
         key = Path("/run/secrets/gigachat_api_key").read_text(encoding="utf-8").strip()
         trial = GigaChatTrial(key, "/run/secrets/gigachat_ca")
     return create_app(demo=demo, model_mode=os.getenv("MOTIV_MODEL_MODE", "cascade"),
-                      static_dir=os.getenv("MOTIV_STATIC_DIR"), trial=trial)
+                      static_dir=os.getenv("MOTIV_STATIC_DIR"), trial=trial, official=official)
