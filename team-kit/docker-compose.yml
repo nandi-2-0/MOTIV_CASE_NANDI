@@ -1,4 +1,20 @@
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: motiv
+      POSTGRES_USER: motiv
+      POSTGRES_PASSWORD: motiv
+    volumes:
+      - motiv_appeals_pg:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U motiv -d motiv"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   app:
     build:
       context: ./app
@@ -11,7 +27,8 @@ services:
     ports:
       - "127.0.0.1:3000:80"
     depends_on:
-      - agent
+      agent:
+        condition: service_healthy
 
   agent:
     build:
@@ -20,5 +37,25 @@ services:
     environment:
       MOTIV_DEMO: "1"
       MOTIV_MODEL_MODE: ${MOTIV_MODEL_MODE:-cascade}
+      MOTIV_DATABASE_URL: postgresql://motiv:motiv@db:5432/motiv
     ports:
-      - "127.0.0.1:8000:8000"
+      # 8000 на хосте занят другим проектом — локально слушаем 8001
+      - "127.0.0.1:8001:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 18
+      start_period: 30s
+
+volumes:
+  motiv_appeals_pg:

@@ -13,6 +13,7 @@ from typing import Annotated
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -28,6 +29,7 @@ from .models import (
     handoff_grounded, payment_problem, refund_reference,
     requested_traffic_offer, roaming_followup_question, service_changes_declined, traffic_balance_requested,
 )
+from .appeals import install_appeals
 from .official import OfficialStand, install_official
 
 
@@ -644,6 +646,17 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
     if trial is not None and (not demo or router is not None):
         raise ValueError("Живая модель доступна только в отдельном тесте с синтетическими профилями")
     app = FastAPI(title="Мотив · локальный агент")
+    # Локально фронт и агент на разных портах → нужен CORS. В проде same-origin /api — MOTIV_CORS_ORIGINS=.
+    cors_default = "http://localhost:3000,http://127.0.0.1:3000"
+    cors_origins = [o.strip() for o in os.getenv("MOTIV_CORS_ORIGINS", cors_default).split(",") if o.strip()]
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
     app.state.demo = DemoStand() if demo else None
     app.state.stand = stand = official if official is not None else app.state.demo
     app.state.router = ModelRouter(mode="strong", strong=trial, timeout=getattr(trial, "turn_timeout", 9)) if trial is not None else (
@@ -657,12 +670,16 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                                        timeout=getattr(official_model, "turn_timeout", 9))
     app.state.metrics = []
     app.state.stand_transport = httpx.ASGITransport(app=app) if stand is not None else None
+    # История обращений — только при MOTIV_DATABASE_URL (PostgreSQL + Alembic).
+    install_appeals(app)
 
     @app.get("/health")
     async def health():
         result = {"ok": True, "demo": demo}
         if official is not None:
             result["stand"] = "official_read_only"
+        if getattr(app.state, "appeals", None) is not None:
+            result["appeals"] = True
         if official_model is not None:
             result["model"] = official_model.status()
         if trial is not None:
@@ -722,6 +739,18 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             trace["decision"] = next((name for name in ("blocked", "handoff", "clarify", "self", "off_topic")
                                       if name in trace["outcomes"]), "clarify")
             app.state.metrics.append(trace)
+            # История обращений — побочная запись, на ответ чата не влияет.
+            try:
+                store = getattr(app.state, "appeals", None)
+                if store is not None and stand.session(authorization) is session:
+                    store.record_turn(
+                        msisdn=session.number,
+                        user_text=body.message.strip(),
+                        events=events,
+                        trace=trace,
+                    )
+            except Exception:
+                logging.getLogger("uvicorn.error").exception("appeals_record_failed")
             if chat_trace:
                 details = {key: trace[key] for key in ("route", "classified_intents", "intents", "reason",
                            "calls", "reads", "decision") if key in trace}

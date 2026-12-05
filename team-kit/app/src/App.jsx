@@ -5,6 +5,8 @@ import AccountMenu from './components/AccountMenu';
 import TopUpSheet from './components/TopUpSheet';
 import HomeScreen from './screens/HomeScreen';
 import SupportScreen from './screens/SupportScreen';
+import AppealsScreen from './screens/AppealsScreen';
+import AppealDetail from './screens/AppealDetail';
 import ChatScreen from './screens/ChatScreen';
 import LoginScreen from './screens/LoginScreen';
 import { getSession, getProfile, getToken, READ_ONLY } from './stand';
@@ -16,6 +18,7 @@ export default function App() {
   const [screen, setScreen] = useState('home');
   const [prev, setPrev] = useState('home');
   const [seed, setSeed] = useState(null);
+  const [appealId, setAppealId] = useState(null);
   const [profile, setProfile] = useState(null);
   const [profileError, setProfileError] = useState('');
   const [hint, setHint] = useState(null);
@@ -33,7 +36,10 @@ export default function App() {
         return p;
       })
       .catch((e) => {
-        if (!getSession() || session?.msisdn !== getSession()?.msisdn) return null;
+        if (!getSession() || session?.msisdn !== getSession()?.msisdn) {
+          if (!getSession()) setAuthed(false);
+          return null;
+        }
         if (e.status === 401) { setAuthed(false); return null; }
         setProfileError(e.message);
         return null;
@@ -64,19 +70,25 @@ export default function App() {
   }, [authed, loadProfile]);
 
   const goChat = (text = null, from = 'home') => { setSeed(text); setPrev(from); setScreen('chat'); };
+  const goAppeals = () => { setAppealId(null); setPrev('support'); setScreen('appeals'); };
+  const goAppeal = (id) => { setAppealId(id); setPrev('appeals'); setScreen('appeal'); };
   const logout = () => {
     setAuthed(false);
     setProfile(null);
     setHint(null);
     setSeed(null);
+    setAppealId(null);
     setTopUp(false);
     setScreen('home');
   };
 
   useEffect(() => {
-    if (screen !== 'chat') return undefined;
+    if (screen !== 'chat' && screen !== 'appeals' && screen !== 'appeal') return undefined;
     window.history.pushState({ screen }, '');
-    const onPop = () => setScreen(prev);
+    const onPop = () => {
+      if (screen === 'appeal') setScreen('appeals');
+      else setScreen(prev);
+    };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, [screen, prev]);
@@ -103,11 +115,24 @@ export default function App() {
               <SupportScreen
                 profile={profile}
                 onOpenChat={(draftText) => goChat(draftText || null, 'support')}
+                onOpenAppeals={goAppeals}
                 onTopUp={READ_ONLY ? undefined : () => { setScreen('home'); setTopUp(true); }}
                 onSuggestChat={(text) => goChat(text, 'support')}
               />
               <TabBar active="support" onNavigate={setScreen} />
             </>
+          )}
+          {authed && screen === 'appeals' && (
+            <AppealsScreen
+              onBack={() => setScreen('support')}
+              onOpenAppeal={goAppeal}
+            />
+          )}
+          {authed && screen === 'appeal' && appealId && (
+            <AppealDetail
+              appealId={appealId}
+              onBack={() => { setAppealId(null); setScreen('appeals'); }}
+            />
           )}
           {authed && screen === 'chat' && (
             <ChatScreen seed={seed} onConsumeSeed={() => setSeed(null)} onBack={() => setScreen(prev)}

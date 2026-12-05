@@ -5,9 +5,13 @@
 
 const RAW_URL = process.env.REACT_APP_STAND_URL;
 export const STAND_URL = (RAW_URL === undefined ? 'http://localhost:8080' : RAW_URL).replace(/\/$/, '');
+// Обращения живут на бэкенде агента (/appeals), не на стенде Мотива.
+const AGENT_RAW = (process.env.REACT_APP_AGENT_URL || '').replace(/\/$/, '');
+export const AGENT_BASE = AGENT_RAW.replace(/\/chat$/i, '');
 const CLIENT_ID = process.env.REACT_APP_CLIENT_ID || 'demo';
 const CLIENT_SECRET = process.env.REACT_APP_CLIENT_SECRET || 'demo';
 const KEY = 'motiv_stand_session';
+const STAND_KEY = 'motiv_stand_url';
 const DEMO = process.env.REACT_APP_MOTIV_DEMO === '1';
 export const READ_ONLY = process.env.REACT_APP_MOTIV_READ_ONLY === '1';
 
@@ -33,6 +37,14 @@ let session = load();
 
 function load() {
   try {
+    // Сменили стенд (хакатон ↔ локальный агент) — старая сессия недействительна.
+    const savedStand = window.sessionStorage.getItem(STAND_KEY);
+    if (savedStand && savedStand !== STAND_URL) {
+      window.sessionStorage.removeItem(KEY);
+      window.sessionStorage.setItem(STAND_KEY, STAND_URL);
+      return null;
+    }
+    window.sessionStorage.setItem(STAND_KEY, STAND_URL);
     const urlToken = new URLSearchParams(window.location.search).get('token');
     if (urlToken) return { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true };
     const raw = window.sessionStorage.getItem(KEY);
@@ -45,6 +57,7 @@ function load() {
 function save(s) {
   session = s;
   try {
+    window.sessionStorage.setItem(STAND_KEY, STAND_URL);
     if (s && !s.fromUrl) window.sessionStorage.setItem(KEY, JSON.stringify(s));
     else if (!s) window.sessionStorage.removeItem(KEY);
   } catch (e) { /* хранилище недоступно — живём в памяти */ }
@@ -94,11 +107,20 @@ export function logout() {
 }
 
 async function refresh() {
-  if (!session || !session.refresh_token) throw new StandError(401, { message: 'Сессия истекла, войдите заново' });
+  if (!session || !session.refresh_token) {
+    save(null);
+    throw new StandError(401, { message: 'Сессия истекла, войдите заново' });
+  }
   const previous = session;
-  const t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: previous.refresh_token });
-  if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
-  save({ ...previous, access_token: t.access_token, refresh_token: t.refresh_token });
+  try {
+    const t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: previous.refresh_token });
+    if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
+    save({ ...previous, access_token: t.access_token, refresh_token: t.refresh_token });
+  } catch (e) {
+    // Чужой/протухший refresh (например, после смены STAND_URL) — только повторный вход.
+    save(null);
+    throw new StandError(401, { message: (e && e.message) || 'Сессия истекла, войдите заново' });
+  }
 }
 
 async function call(path, { method = 'GET', body, query, signal } = {}, retried = false) {
@@ -135,6 +157,28 @@ export const handoff = (payload) => call('/handoff', { method: 'POST', body: pay
 export const resetSubscriber = () => call('/reset', { method: 'POST' });
 // Ссылка на пополнение на нужную сумму. Платит человек на странице оплаты, не агент.
 export const createPaymentLink = (amount) => call('/payment/link', { method: 'POST', body: { amount } });
+
+/** Запросы к API агента (история обращений), не к STAND_URL. */
+async function agentCall(path) {
+  if (!session) throw new StandError(401, { message: 'Нужно войти' });
+  const base = AGENT_BASE;
+  if (!base) {
+    throw new StandError(503, { message: 'Не задан REACT_APP_AGENT_URL — обращения доступны через агента' });
+  }
+  const previous = session;
+  const r = await fetch(`${base}${path}`, {
+    headers: { Authorization: `Bearer ${previous.access_token}`, Accept: 'application/json' },
+  });
+  const data = await r.json().catch(() => ({}));
+  if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
+  if (!r.ok) throw new StandError(r.status, data.detail ? { message: String(data.detail) } : data);
+  return data;
+}
+
+/** GET /appeals на агенте — список обращений текущего абонента. */
+export const listAppeals = () => agentCall('/appeals');
+/** GET /appeals/:id на агенте. */
+export const getAppeal = (id) => agentCall(`/appeals/${encodeURIComponent(id)}`);
 
 // Ссылки на оплату открываются с токеном абонента во фрагменте (как «телефон абонента»): приложение добавляет его само,
 // поэтому агенту токен в ссылку вставлять не нужно.
