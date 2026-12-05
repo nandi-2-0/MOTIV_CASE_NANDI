@@ -1465,27 +1465,23 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
         def encode(event):
             return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
-        async def stream():
-            if session.number in limits.active_chat:
-                yield encode({"type": "error", "text": "Дождитесь ответа на предыдущий запрос."})
-                return
-            with limits.chat_slot(session.number):
-                trace["first_status_ms"] = (perf_counter() - start) * 1000
-                yield encode({"type": "status", "label": "Проверяю запрос…"})
-                try:
-                    if stand.session(authorization) is session and session.revision == revision:
-                        with collect_steps(steps):
-                            try:
-                                with model_subscriber(session.number):
-                                    events = await respond(app, session, revision, authorization, body.message.strip(), trace)
-                            except ProfileUnavailable:
-                                record("handoff_decision", reason="stand_read_failed")
-                                raise
-                    else:
-                        events = []
-                except ProfileUnavailable:
-                    trace["outcomes"].append("handoff")
-                    events = [message(FALLBACK, [reply("Позвать оператора", "Позовите оператора")])]
+        async def response_events():
+            trace["first_status_ms"] = (perf_counter() - start) * 1000
+            yield encode({"type": "status", "label": "Проверяю запрос…"})
+            try:
+                if stand.session(authorization) is session and session.revision == revision:
+                    with collect_steps(steps):
+                        try:
+                            with model_subscriber(session.number):
+                                events = await respond(app, session, revision, authorization, body.message.strip(), trace)
+                        except ProfileUnavailable:
+                            record("handoff_decision", reason="stand_read_failed")
+                            raise
+                else:
+                    events = []
+            except ProfileUnavailable:
+                trace["outcomes"].append("handoff")
+                events = [message(FALLBACK, [reply("Позвать оператора", "Позовите оператора")])]
             if stand.session(authorization) is not session or session.revision != revision:
                 events = [{"type": "error", "text": "Сессия изменилась. Отправьте запрос заново."}]
             if stand.read_only:
@@ -1541,6 +1537,15 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                 logging.getLogger("uvicorn.error").info(
                     "motiv_chat_trace %s", json.dumps(trace["diagnostics"], ensure_ascii=False)
                 )
+
+        async def stream():
+            if session.number in limits.active_chat:
+                yield encode({"type": "error", "text": "Дождитесь ответа на предыдущий запрос."})
+                return
+            # Закрывать обращение можно после записи последнего хода.
+            with limits.chat_slot(session.number):
+                async for event in response_events():
+                    yield event
 
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})

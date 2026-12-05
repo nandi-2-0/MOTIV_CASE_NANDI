@@ -626,10 +626,10 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         self.expected_kb_q = "Как я могу настроить телефон в качестве модема?"
         headers = await login(self.client, "9000000001")
         for prompt, expected, source in (
-            ("Как открыть интернет на ПК через мобильник?", "Режим модема", "sverdlovsk_oblast/support)"),
+            ("Как открыть интернет на ПК через мобильник?", "Режим модема", "support#faq-category-9"),
             ("У меня остались минуты. Сгорят ли они к следующему месяцу?", "своевременном списании", "services/perenos-ostatkov"),
             ("Сколько будет стоить звонок из России в другую страну?", "международной связи", "services/mn-svyaz"),
-            ("Я сейчас в другой стране и хочу позвонить домой. Сколько возьмут?", "условия роуминга", "sverdlovsk_oblast/support)"),
+            ("Я сейчас в другой стране и хочу позвонить домой. Сколько возьмут?", "условия роуминга", "support#faq-category-12"),
         ):
             with self.subTest(prompt=prompt):
                 response = await self.client.post("/chat", headers=headers, json={"message": prompt})

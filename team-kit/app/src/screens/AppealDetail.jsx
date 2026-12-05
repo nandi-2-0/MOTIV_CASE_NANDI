@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { FiArrowLeft } from 'react-icons/fi';
 import { getAppeal } from '../stand';
+import MessageText from '../components/MessageText';
 
 const STATUS_LABEL = {
   open: 'В работе',
@@ -89,7 +90,11 @@ export default function AppealDetail({ appealId, onBack, onContinueChat }) {
                   + (m.kind === 'system' ? ' sys' : '')
                 }
               >
-                <div className="appeal-bubble-text">{m.text}</div>
+                <div className="appeal-bubble-text">
+                  {m.role === 'assistant' && m.kind === 'message'
+                    ? <MessageText text={m.text} preserveWhitespace />
+                    : m.text}
+                </div>
                 <span className="appeal-bubble-t">{formatWhen(m.created_at)}</span>
               </div>
             ))}

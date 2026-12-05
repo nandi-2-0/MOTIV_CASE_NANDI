@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import threading
@@ -28,6 +29,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 
+from .conversation import reset_conversation
 from .orm import AppealRow
 from .security import contains_secret
 
@@ -554,6 +556,21 @@ def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> Appeal
     def _encode(event: dict) -> str:
         return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
+    @app.post("/appeals/close")
+    async def close_appeal(request: Request):
+        session = _session(request)
+        limits = app.state.limits
+        if session.number in limits.active_chat:
+            raise HTTPException(409, "Дождитесь завершения предыдущего ответа и повторите очистку.")
+        with limits.chat_slot(session.number):
+            try:
+                closed = await run_in_threadpool(store.close_open, session.number)
+            except Exception:
+                logging.getLogger("uvicorn.error").error("appeals_close_failed")
+                raise HTTPException(503, "Не удалось закрыть обращение. Повторите попытку.") from None
+            reset_conversation(session)
+        return {"closed": closed}
+
     @app.get("/appeals")
     async def list_appeals(request: Request):
         session = _session(request)
@@ -562,12 +579,6 @@ def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> Appeal
         if _session(request) is not session or session.revision != revision:
             raise HTTPException(401, "Сессия изменилась, войдите заново")
         return {"results": results}
-
-    @app.post("/appeals/close")
-    async def close_appeal(request: Request):
-        session = _session(request)
-        closed = store.close_open(session.number)
-        return {"closed": closed}
 
     @app.post("/appeals/{appeal_id}/resume")
     async def resume_appeal(appeal_id: str, request: Request):
@@ -580,24 +591,30 @@ def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> Appeal
             raise HTTPException(409, "Обращение уже передано оператору")
 
         async def stream():
-            yield _encode({"type": "status", "label": "Изучаю историю обращения…"})
-            # Уже попавший в БД мусор прогрева (промпт-факты) вычищаем при продолжении.
-            store.scrub_resume_noise(session.number, appeal_id)
-            reopened = store.reopen(session.number, appeal_id)
-            if reopened is None:
-                yield _encode({"type": "error", "text": "Не удалось продолжить это обращение"})
+            limits = app.state.limits
+            if session.number in limits.active_chat:
+                yield _encode({"type": "error", "text": "Дождитесь завершения текущего запроса."})
                 return
+            with limits.chat_slot(session.number):
+                yield _encode({"type": "status", "label": "Изучаю историю обращения…"})
+                # Уже попавший в БД мусор прогрева (промпт-факты) вычищаем при продолжении.
+                store.scrub_resume_noise(session.number, appeal_id)
+                reopened = store.reopen(session.number, appeal_id)
+                if reopened is None:
+                    yield _encode({"type": "error", "text": "Не удалось продолжить это обращение"})
+                    return
 
-            history = store.chat_history(session.number, appeal_id)
-            # Восстанавливаем контекст интентов для следующих реплик в /chat.
-            intents = [str(i) for i in (reopened.intents or []) if i]
-            session.previous = tuple(i for i in intents if i not in {"clarify", "off_topic"})
+                history = store.chat_history(session.number, appeal_id)
+                # Восстанавливаем контекст интентов для следующих реплик в /chat.
+                intents = [str(i) for i in (reopened.intents or []) if i]
+                reset_conversation(session)
+                session.previous = tuple(i for i in intents if i not in {"clarify", "off_topic"})
 
-            yield _encode({"type": "status", "label": "Готовлю ответ…"})
-            # Только абонентский текст. synthesize(facts) сюда нельзя — он возвращает
-            # служебные строки как «ответ» и они утекали в UI.
-            text = _resume_reply(reopened, history)
-            yield _encode({"type": "message", "text": text})
+                yield _encode({"type": "status", "label": "Готовлю ответ…"})
+                # Только абонентский текст. synthesize(facts) сюда нельзя — он возвращает
+                # служебные строки как «ответ» и они утекали в UI.
+                text = _resume_reply(reopened, history)
+                yield _encode({"type": "message", "text": text})
 
         return StreamingResponse(
             stream(),

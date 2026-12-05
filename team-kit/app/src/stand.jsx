@@ -216,7 +216,13 @@ export const listAppeals = () => agentCall('/appeals');
 /** GET /appeals/:id на агенте. */
 export const getAppeal = (id) => agentCall(`/appeals/${encodeURIComponent(id)}`);
 /** POST /appeals/close — закрыть текущий чат как отдельное обращение. */
-export const closeAppeal = () => agentCall('/appeals/close', { method: 'POST' });
+export async function closeAppeal() {
+  const data = await agentCall('/appeals/close', { method: 'POST' });
+  if (!data || !Object.prototype.hasOwnProperty.call(data, 'closed')) {
+    throw new StandError(502, { message: 'Сервер не подтвердил закрытие обращения' });
+  }
+  return data;
+}
 
 /**
  * POST /appeals/:id/resume — продолжить обращение (SSE как /chat).
@@ -260,9 +266,27 @@ export async function* resumeAppealChat(appealId, token) {
   }
 }
 
+function isPublicSupportUrl(url) {
+  if (url.username || url.password) return false;
+  if (url.origin === 'https://motivtelecom.ru') {
+    return !url.search && (!url.hash || (
+      /^\/[a-z_]+\/support\/?$/.test(url.pathname) && /^#faq-category-\d+$/.test(url.hash)
+    ));
+  }
+  if (url.origin === 'https://support.google.com') {
+    return /^\/android\/answer\/\d+\/?$/.test(url.pathname) && !url.hash &&
+      (!url.search || /^\?hl=ru(?:-RU)?$/.test(url.search));
+  }
+  if (url.origin === 'https://support.apple.com') {
+    return /^\/[a-z]{2}-[a-z]{2}\/\d{6}\/?$/.test(url.pathname) && !url.search && !url.hash;
+  }
+  return false;
+}
+
 // Ссылки на оплату открываются с токеном абонента во фрагменте (как «телефон абонента»): приложение добавляет его само,
 // поэтому агенту токен в ссылку вставлять не нужно.
 export function withToken(url, payment = false) {
+  if (typeof url !== 'string' || !url.trim()) return null;
   try {
     const base = new URL(STAND_URL ? STAND_URL + '/' : '/', window.location.origin);
     const u = new URL(url, base);
@@ -271,7 +295,7 @@ export function withToken(url, payment = false) {
       const fragment = new URLSearchParams(u.hash.slice(1));
       return fragment.size === 1 && fragment.get('token') ? u.toString() : null;
     }
-    if (!payment && u.origin === 'https://motivtelecom.ru' && !u.username && !u.password && !u.search && !u.hash) {
+    if (!payment && isPublicSupportUrl(u)) {
       return u.toString();
     }
     if (u.origin !== base.origin || u.username || u.password || u.search || u.hash) return null;

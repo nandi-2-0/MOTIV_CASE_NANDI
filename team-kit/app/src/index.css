@@ -416,7 +416,8 @@ button { font-family: inherit; }
 .msg p { margin: 2px 0; }
 .msg .t { display: block; font-size: 11px; margin-top: 5px; color: var(--muted); }
 .msg.out .t { color: #f1d8c6; text-align: right; }
-.msg a { text-decoration: underline; word-break: break-all; }
+.msg a:not(.msg-action-btn), .appeal-bubble-text a { text-decoration: underline; overflow-wrap: anywhere; }
+.msg-actions-row a { overflow-wrap: anywhere; }
 
 .sources { margin-top: 10px; padding-top: 9px; border-top: 1px solid rgba(255,255,255,0.09); display: flex; flex-wrap: wrap; gap: 6px; }
 .source-chip {
@@ -624,6 +625,36 @@ button { font-family: inherit; }
 }
 .appeal-empty-tt { font-size: 17px; font-weight: 700; color: #fff; }
 .appeal-empty-sub { font-size: 13px; max-width: 240px; line-height: 1.4; }
+.appeal-filters { display: grid; gap: 8px; padding: 0 16px 14px; }
+.appeal-search {
+  display: flex; align-items: center; gap: 10px; min-height: 46px; padding-left: 12px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  color: var(--muted);
+}
+.appeal-search > svg { flex: 0 0 auto; }
+.appeal-search input {
+  flex: 1 1 auto; min-width: 0; min-height: 44px; padding: 0 8px 0 0;
+  border: 0; background: transparent; color: var(--text); font: inherit; font-size: 16px;
+}
+.appeal-search input::placeholder { color: var(--muted); }
+.appeal-search input::-webkit-search-cancel-button { appearance: none; }
+.appeal-search input:focus { outline: none; }
+.appeal-search:focus-within { border-color: var(--orange); }
+.appeal-search button {
+  flex: 0 0 44px; height: 44px; display: grid; place-items: center;
+  border: 0; border-radius: 10px; background: transparent; color: var(--muted); cursor: pointer;
+}
+.appeal-status-filter { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 14px; }
+.appeal-status-filter span { position: relative; min-width: 0; }
+.appeal-status-filter select {
+  max-width: 100%; min-height: 44px; padding: 0 34px 0 12px; appearance: none;
+  border: 1px solid var(--line); border-radius: 10px; color: var(--text);
+  background: var(--card); color-scheme: dark; font: inherit; font-size: 16px; cursor: pointer;
+}
+.appeal-status-filter svg { position: absolute; right: 12px; top: 14px; pointer-events: none; }
+.appeal-search button:focus-visible, .appeal-status-filter select:focus-visible {
+  outline: 2px solid var(--orange); outline-offset: -2px;
+}
 .appeal-list { display: flex; flex-direction: column; gap: 8px; padding: 0 16px 24px; }
 .appeal-item {
   display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
@@ -634,7 +665,8 @@ button { font-family: inherit; }
 .appeal-item-row { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 4px; }
 .appeal-item-tt {
   flex: 1 1 auto; min-width: 0; font-size: 15px; font-weight: 700; line-height: 1.3;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  overflow: hidden; overflow-wrap: anywhere; display: -webkit-box;
+  -webkit-box-orient: vertical; -webkit-line-clamp: 2;
 }
 .appeal-badge {
   flex: 0 0 auto; padding: 3px 8px; border-radius: 999px;

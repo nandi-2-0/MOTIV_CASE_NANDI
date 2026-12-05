@@ -201,9 +201,7 @@ def verified_topic_answer(topic, article):
 
 
 def source_link(article):
-    # The chat client accepts public MOTIV links without a URL fragment.
-    address = article["url"].partition("#")[0]
-    return f"\n\n[Источник: сайт МОТИВ]({address})"
+    return f"\n\n[Источник: сайт МОТИВ]({article['url']})"
 
 
 def trusted_url(value):
