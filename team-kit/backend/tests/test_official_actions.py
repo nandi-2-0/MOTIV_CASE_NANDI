@@ -53,3 +53,18 @@ class OfficialActionsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Exception):
             stand.human_url(session, "https://example.com/pay/test")
         self.assertIn("/phone#token=", stand.human_url(session, "/phone"))
+
+    async def test_official_diagnostic_buttons_do_not_point_to_demo_only_guides(self):
+        from backend.fixtures import fixture_profiles
+        from backend.demo import local_date
+        from backend.billing import parse_profile
+        from backend.main import diagnostic
+        stand = OfficialStand("test-client", "test-secret", read_only=False)
+        profiles = fixture_profiles(local_date())
+        for number in ("9000000001", "9000000002"):
+            session = OfficialSession(number, monotonic() + 300)
+            event, _ = diagnostic(stand, session, parse_profile(profiles[number]))
+            self.assertFalse(any(button.get("url", "").startswith("./guide/") for button in event["buttons"]))
+            if number.endswith("1"):
+                self.assertEqual(event["buttons"][0]["kind"], "link")
+                self.assertEqual(event["buttons"][0]["url"], "https://motivtelecom.ru/sverdlovsk_oblast/support")

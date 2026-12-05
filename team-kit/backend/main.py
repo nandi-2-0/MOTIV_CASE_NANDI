@@ -258,9 +258,15 @@ def diagnostic(stand, session, profile, *, profile_diagnosis=None, offer_changes
                if offer_changes and (button := service_button(stand, session, profile, key, action))]
     text = details.get(reason, "")
     if reason == 1:
-        buttons.append({"kind": "link", "label": "Доступные сервисы", "url": "./guide/allowlist"})
+        if isinstance(stand, OfficialStand):
+            buttons.append({"kind": "link", "label": "Доступные сервисы", "url": "https://motivtelecom.ru/sverdlovsk_oblast/support"})
+        else:
+            buttons.append({"kind": "link", "label": "Доступные сервисы", "url": "./guide/allowlist"})
     elif reason == 2:
-        buttons.append({"kind": "link", "label": "Пройти проверку", "url": "./guide/cooldown"})
+        if isinstance(stand, OfficialStand):
+            buttons.append({"kind": "link", "label": "Поддержка МОТИВ", "url": "https://motivtelecom.ru/sverdlovsk_oblast/support"})
+        else:
+            buttons.append({"kind": "link", "label": "Пройти проверку", "url": "./guide/cooldown"})
     elif reason == 3:
         text = f"Абонплата {rub(profile.fee)} не списана, на балансе {rub(profile.balance)}."
         if result.amount > 0:
