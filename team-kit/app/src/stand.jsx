@@ -1,8 +1,7 @@
 // Клиент стенда Мотива: вход (по образцу S-02), профиль, база знаний, действия с услугами.
-// В Compose /api обслуживает локальный демостенд. Доступ реальной команды хранится на сервере.
+// В Compose /api обслуживает сервер. Доступ команды к официальному стенду хранится на сервере.
 // Токен абонента можно передать в адресе, как в WebView приложения: ?token=<access_token>
 
-// Пустая строка — стенд на том же адресе, что и приложение (демо-сборка на стенде: /app/).
 const RAW_URL = process.env.REACT_APP_STAND_URL;
 export const STAND_URL = (RAW_URL === undefined ? 'http://localhost:8080' : RAW_URL).replace(/\/$/, '');
 const KEY = 'motiv_stand_session';
@@ -96,12 +95,13 @@ async function refresh() {
   save({ ...previous, access_token: t.access_token, refresh_token: t.refresh_token });
 }
 
-async function call(path, { method = 'GET', body, query } = {}, retried = false) {
+async function call(path, { method = 'GET', body, query, signal } = {}, retried = false) {
   if (!session) throw new StandError(401, { message: 'Нужно войти' });
   const previous = session;
   const qs = query ? '?' + new URLSearchParams(query).toString() : '';
   const r = await fetch(`${STAND_URL}${path}${qs}`, {
     method,
+    signal,
     headers: { Authorization: `Bearer ${previous.access_token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -109,7 +109,7 @@ async function call(path, { method = 'GET', body, query } = {}, retried = false)
   if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
   if (r.status === 401 && data.code === 10121 && method === 'GET' && !retried) {
     await refresh();
-    return call(path, { method, body, query }, true);
+    return call(path, { method, body, query, signal }, true);
   }
   if (!r.ok) throw new StandError(r.status, data);
   return data;
@@ -117,7 +117,9 @@ async function call(path, { method = 'GET', body, query } = {}, retried = false)
 
 // --- методы стенда ---
 export const getProfile = () => call('/profile');
-export const searchKb = (q, limit = 5) => call('/kb/search', { query: { q, limit } });
+/** GET /kb/search?q=&limit= — opts.signal для отмены при debounce. */
+export const searchKb = (q, limit = 5, opts = {}) =>
+  call('/kb/search', { query: { q, limit: READ_ONLY ? Math.min(limit, 5) : limit }, signal: opts.signal });
 export const checkService = (serviceId, action, proposalId) =>
   call('/services/check', { method: 'POST', body: { service_id: serviceId, action,
     ...(DEMO ? { proposal_id: proposalId } : {}) } });

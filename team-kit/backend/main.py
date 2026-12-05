@@ -280,6 +280,14 @@ async def read_stand(app, authorization, path, **params):
     return payload
 
 
+def related_knowledge(article):
+    parts = []
+    for related in article.get("related", ()):
+        text = f"\n{related['text']}" if related["text"] else ""
+        parts.append(f"\n\n[Связанная справка: сайт МОТИВ]({related['url']}){text}")
+    return "".join(parts)
+
+
 async def respond(app, session, revision, authorization, text, trace):
     stand = app.state.stand
     router = app.state.router
@@ -387,13 +395,15 @@ async def respond(app, session, revision, authorization, text, trace):
                 if articles and articles[0].get("source") == "website":
                     article = articles[0]
                     answer = article["text"] or "Нашёл справку по теме на сайте МОТИВ."
-                    events.append(message(f"{answer}\n\n[Источник: сайт МОТИВ]({article['url']})"))
+                    answer += f"\n\n[Источник: сайт МОТИВ]({article['url']})"
+                    events.append(message(answer + related_knowledge(article)))
                 elif articles and articles[0].get("text"):
                     answer = articles[0]["text"]
                     if supplement := result.get("supplement"):
                         if supplement.get("direct_match") and supplement.get("text"):
                             answer += f"\n\nДополнение с сайта МОТИВ\n{supplement['text']}"
                         answer += f"\n\n[Дополнительно: справка на сайте МОТИВ]({supplement['url']})"
+                        answer += related_knowledge(supplement)
                     if query == "роуминг" and re.search(r"\b(?:сколько|цен\w*|стои\w*|возьмут)\b", normalized(text)):
                         answer += " В доступной справке нет подтверждённой стоимости для вашей поездки."
                     events.append(message(answer))

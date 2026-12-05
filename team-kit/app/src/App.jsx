@@ -104,7 +104,7 @@ export default function App() {
             <>
               <SupportScreen
                 profile={profile}
-                onOpenChat={() => goChat(null, 'support')}
+                onOpenChat={(draftText) => goChat(draftText || null, 'support')}
                 onTopUp={READ_ONLY ? undefined : () => { setScreen('home'); setTopUp(true); }}
                 onSuggestChat={(text) => goChat(text, 'support')}
               />

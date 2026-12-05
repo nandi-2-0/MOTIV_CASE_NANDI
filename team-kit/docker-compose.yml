@@ -4,6 +4,10 @@ services:
     security_opt: ["no-new-privileges:true"]
     build:
       context: ./app
+      args:
+        REACT_APP_STAND_URL: /api
+        REACT_APP_AGENT_URL: /api/chat
+        REACT_APP_MOTIV_DEMO: "1"
     ports:
       - "127.0.0.1:3000:8080"
     depends_on:
