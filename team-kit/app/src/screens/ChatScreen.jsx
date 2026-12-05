@@ -25,7 +25,10 @@ function renderInline(text, keyBase) {
     if (m.index > last) nodes.push(text.slice(last, m.index));
     if (m[1] !== undefined) nodes.push(<strong key={`${keyBase}-${i}`}>{m[1]}</strong>);
     else if (m[2] !== undefined) nodes.push(<code key={`${keyBase}-${i}`}>{m[2]}</code>);
-    else nodes.push(<a key={`${keyBase}-${i}`} href={withToken(m[4])} target="_blank" rel="noopener noreferrer">{m[3]}</a>);
+    else {
+      const url = withToken(m[4]);
+      nodes.push(url ? <a key={`${keyBase}-${i}`} href={url} target="_blank" rel="noopener noreferrer">{m[3]}</a> : m[3]);
+    }
     last = re.lastIndex; i++;
   }
   if (last < text.length) nodes.push(text.slice(last));
@@ -111,8 +114,9 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
     setDraftMessage('');
     requestAnimationFrame(() => resizeDraft(inputRef.current));
     const history = messagesRef.current
-      .filter((m) => !m.steps && !m.system && (m.role === 'user' || m.role === 'assistant'))
-      .map((m) => ({ role: m.role, content: asHistoryText(m) }))
+      .filter((m) => m.role === 'user' && !m.system)
+      .slice(-8)
+      .map((m) => ({ role: m.role, content: asHistoryText(m).slice(0, 1000) }))
       .filter((m) => m.content);
     push({ role: 'user', text });
 
@@ -171,7 +175,10 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
 
   const onButton = (b) => {
     if (b.kind === 'reply') sendMessage(b.text || b.label);
-    else if (b.kind === 'link' && b.url) window.open(withToken(b.url), '_blank', 'noopener');
+    else if (b.kind === 'link' && b.url) {
+      const url = withToken(b.url);
+      if (url) window.open(url, '_blank', 'noopener,noreferrer');
+    }
     else if (b.kind === 'topup') setTopUp(b);
     else if (b.kind === 'service') setSheet(b);
     else if (b.kind === 'handoff') doHandoff(b);
@@ -283,6 +290,7 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
         <textarea
           ref={inputRef}
           rows={1}
+          maxLength={4000}
           value={draftMessage}
           onChange={(e) => setDraftMessage(e.target.value)}
           onKeyDown={(e) => {

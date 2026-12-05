@@ -4,10 +4,20 @@ COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY public ./public
 COPY src ./src
-ENV REACT_APP_STAND_URL=/api REACT_APP_AGENT_URL=/api/chat REACT_APP_MOTIV_DEMO=1
+COPY build.mjs ./
+ARG REACT_APP_MOTIV_DEMO=1
+ENV REACT_APP_STAND_URL=/api REACT_APP_AGENT_URL=/api/chat REACT_APP_MOTIV_DEMO=${REACT_APP_MOTIV_DEMO}
 RUN npm run build
 
-FROM nginx:1.27-alpine
+FROM nginx:stable
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && sed -i '/^[[:space:]]*user[[:space:]]/d; s|^[[:space:]]*pid[[:space:]].*|pid /tmp/nginx.pid;|' /etc/nginx/nginx.conf \
+    && chown -R nginx:nginx /var/cache/nginx
+RUN apt-get purge -y --autoremove \
+    nginx-module-acme nginx-module-geoip nginx-module-image-filter nginx-module-njs nginx-module-xslt
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/build /usr/share/nginx/html
-EXPOSE 80
+USER nginx
+EXPOSE 8080

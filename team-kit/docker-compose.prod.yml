@@ -1,23 +1,24 @@
 # Прод: app + agent только на localhost, снаружи — host nginx (dynastyrtf.ru).
 services:
   app:
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     build:
       context: ./app
       args:
-        REACT_APP_STAND_URL: ${STAND_URL}
-        REACT_APP_CLIENT_ID: ${CLIENT_ID}
-        REACT_APP_CLIENT_SECRET: ${CLIENT_SECRET}
-        # Тот же origin, что и сайт — nginx проксирует /chat → agent
-        REACT_APP_AGENT_URL: ${AGENT_PUBLIC_URL:-/chat}
-    ports: ["127.0.0.1:3011:80"]
+        REACT_APP_MOTIV_DEMO: "0"
+    ports: ["127.0.0.1:3011:8080"]
+    depends_on:
+      - agent
     restart: unless-stopped
 
   agent:
-    build: ./agent-example
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
     environment:
-      STAND_URL: ${STAND_URL}
-      LLM_BASE_URL: ${LLM_BASE_URL:-}
-      LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-}
+      MOTIV_DEMO: "0"
     ports: ["127.0.0.1:8011:8000"]
     restart: unless-stopped

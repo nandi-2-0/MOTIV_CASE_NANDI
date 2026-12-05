@@ -22,8 +22,14 @@ let session = load();
 
 function load() {
   try {
-    const urlToken = new URLSearchParams(window.location.search).get('token');
-    if (urlToken) return { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true };
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('token')) {
+      const urlToken = url.searchParams.get('token');
+      url.searchParams.delete('token');
+      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+      try { window.sessionStorage.removeItem(KEY); } catch (e) { /* хранилище недоступно */ }
+      return urlToken ? { access_token: urlToken, refresh_token: null, fromUrl: true } : null;
+    }
     const raw = window.sessionStorage.getItem(KEY);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {
@@ -56,7 +62,7 @@ async function tokenRequest(params) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      ...(DEMO ? { Authorization: 'Basic ' + btoa('demo:demo') } : {}),
+      ...(process.env.REACT_APP_MOTIV_DEMO === '1' ? { Authorization: 'Basic ' + btoa('demo:demo') } : {}),
     },
     body: new URLSearchParams(params).toString(),
   });
@@ -123,16 +129,20 @@ export const createPaymentLink = (amount) => call('/payment/link', { method: 'PO
 
 // Ссылки на оплату открываются с токеном абонента во фрагменте (как «телефон абонента»): приложение добавляет его само,
 // поэтому агенту токен в ссылку вставлять не нужно.
-export function withToken(url) {
+export function withToken(url, payment = false) {
   try {
     const base = new URL(STAND_URL ? STAND_URL + '/' : '/', window.location.origin);
     const u = new URL(url, base);
-    if (u.origin === base.origin && u.pathname.startsWith(base.pathname + 'pay/') && !u.hash) {
-      u.hash = `token=${encodeURIComponent(getToken() || '')}`;
+    if (u.origin !== base.origin || u.username || u.password || u.search || u.hash) return null;
+    const path = u.pathname.slice(base.pathname.length);
+    if (!u.pathname.startsWith(base.pathname)) return null;
+    if (payment && /^pay\/[A-Za-z0-9_-]+$/.test(path) && getToken()) {
+      u.hash = `token=${encodeURIComponent(getToken())}`;
+      return u.toString();
     }
-    return u.toString();
+    return !payment && ['guide/allowlist', 'guide/cooldown'].includes(path) ? u.toString() : null;
   } catch (e) {
-    return url;
+    return null;
   }
 }
 

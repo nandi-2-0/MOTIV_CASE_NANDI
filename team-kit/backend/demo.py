@@ -1,12 +1,12 @@
 """Локальная имитация стенда с синтетическими аккаунтами."""
 
-import asyncio
 import secrets
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic
 from urllib.parse import parse_qs
+from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -32,7 +32,6 @@ class Session:
     previous_kb: str = ""
     last_charge_scope: tuple[date | None, int | None] = (None, None)
     revision: int = 0
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     proposals: dict = field(default_factory=dict)
     queries: dict = field(default_factory=dict)
     sms: list = field(default_factory=list)
@@ -42,6 +41,7 @@ class Session:
 class Query:
     service_id: int
     action: str
+    price: int | None
     code: str
     expires: float
     attempts: int = 3
@@ -56,21 +56,21 @@ class Payment:
 
 
 class CheckIn(BaseModel):
-    service_id: int
-    action: str
-    proposal_id: str | None = None
+    service_id: int = Field(strict=True, gt=0)
+    action: Literal["activate", "deactivate"]
+    proposal_id: str | None = Field(default=None, max_length=64)
 
 
 class ConfirmIn(BaseModel):
-    query_id: str
-    verify_code: str
+    query_id: str = Field(max_length=64)
+    verify_code: str = Field(max_length=16)
 
 
 class HandoffIn(BaseModel):
     summary: str = Field(max_length=1800)
     question: str = Field(max_length=4000)
-    checked: list[str] | None = None
-    intent: str | None = None
+    checked: list[str] | None = Field(default=None, max_length=16)
+    intent: str | None = Field(default=None, max_length=64)
 
 
 class DemoStand:
@@ -91,20 +91,22 @@ class DemoStand:
 
     def log(self, method, path, session=None):
         self.journal.append({"method": method, "path": path})
+        if len(self.journal) > 4096:
+            del self.journal[:1024]
 
     def contains_credential(self, text):
         return any(token in text for token in (*self.tokens, *self.refresh)) or any(
             query.code in text for session in self.tokens.values() for query in session.queries.values()
         )
 
-    def proposal(self, session, service, action):
+    def proposal(self, session, service, action, price):
         session.proposals = {
             key: value for key, value in session.proposals.items() if value[2] > monotonic()
         }
         if len(session.proposals) >= 100:
             session.proposals.pop(next(iter(session.proposals)))
         key = secrets.token_urlsafe(24)
-        session.proposals[key] = (service, action, monotonic() + 600)
+        session.proposals[key] = (service, action, monotonic() + 600, price)
         return key
 
     def limit(self, number):
@@ -131,6 +133,7 @@ KB = {
 
 
 def install(app: FastAPI, stand: DemoStand):
+    limits = app.state.limits
     def auth(req):
         return stand.session(req.headers.get("authorization"))
 
@@ -139,11 +142,18 @@ def install(app: FastAPI, stand: DemoStand):
 
     @app.post("/oauth/token")
     async def token(req: Request):
+        limits.check("login", 180, 60)
         stand.log("POST", "/oauth/token")
         # Это публичные параметры локальной имитации.
         if req.headers.get("authorization") != "Basic ZGVtbzpkZW1v":
             return error(401, 10111, "Неверный доступ демостенда")
-        values = parse_qs((await req.body()).decode("utf-8", errors="replace"))
+        try:
+            values = parse_qs((await req.body()).decode("utf-8", errors="replace"), max_num_fields=8)
+        except ValueError:
+            return error(400, 10110, "Неверные данные для входа")
+        now = monotonic()
+        stand.tokens = {key: value for key, value in stand.tokens.items() if value.expires > now}
+        stand.refresh = {key: value for key, value in stand.refresh.items() if value[1].expires + 86400 > now}
         grant = values.get("grant_type", [""])[0]
         if grant == "refresh_token":
             entry = stand.refresh.pop(values.get("refresh_token", [""])[0], None)
@@ -161,6 +171,8 @@ def install(app: FastAPI, stand: DemoStand):
                 return error(403, 10030, "Корпоративный абонент")
             if number not in stand.profiles:
                 return error(400, 10110, "Абонент не найден")
+            if len(stand.refresh) >= 512:
+                limits.reject("active_sessions")
             session = Session(number, 0)
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         session.expires = monotonic() + 3600
@@ -200,6 +212,7 @@ def install(app: FastAPI, stand: DemoStand):
     async def check(req: Request, body: CheckIn):
         if not (session := auth(req)):
             return expired()
+        limits.check("service_check", 12, 300, session.number)
         stand.log("POST", "/services/check", session)
         proposal = session.proposals.get(body.proposal_id)
         if not proposal or proposal[:2] != (body.service_id, body.action) or proposal[2] <= monotonic():
@@ -209,15 +222,21 @@ def install(app: FastAPI, stand: DemoStand):
         service = profile.services.get(body.service_id)
         if not service or not service.allows(body.action):
             return error(409, 10203, "Текущее состояние услуги изменилось")
+        if service.price != proposal[3]:
+            session.proposals.pop(body.proposal_id)
+            return error(409, 10203, "Цена изменилась. Запросите услугу в чате заново.")
         if body.action == "activate" and service.price and (
             profile.balance is None or profile.balance < service.price
         ):
             return error(409, 10202, "Недостаточно средств", required_rub=service.price / 100,
                          balance_rub=profile.balance / 100 if profile.balance is not None else None)
         session.proposals.pop(body.proposal_id)
+        session.queries = {key: query for key, query in session.queries.items() if query.expires > monotonic()}
+        if len(session.queries) >= 12:
+            limits.reject("pending_confirmations")
         key = secrets.token_urlsafe(20)
         code = f"{secrets.randbelow(1000000):06d}"
-        session.queries[key] = Query(body.service_id, body.action, code, monotonic() + 300)
+        session.queries[key] = Query(body.service_id, body.action, service.price, code, monotonic() + 300)
         session.sms = [*session.sms[-9:], {"text": f"Код подтверждения услуги: {code}"}]
         item = next(s for s in raw["available_services"] if s["id"] == body.service_id)
         return {"query_id": key, "code_expired_time": 300, "service": item}
@@ -226,6 +245,7 @@ def install(app: FastAPI, stand: DemoStand):
     async def confirm(req: Request, body: ConfirmIn):
         if not (session := auth(req)):
             return expired()
+        limits.check("service_confirm", 36, 300, session.number)
         stand.log("POST", "/services/confirm", session)
         query = session.queries.get(body.query_id)
         if query is None:
@@ -245,6 +265,8 @@ def install(app: FastAPI, stand: DemoStand):
         service = profile.services.get(query.service_id)
         if not service or not service.allows(query.action):
             return error(409, 10203, "Текущее состояние услуги изменилось")
+        if service.price != query.price:
+            return error(409, 10203, "Цена изменилась. Запросите услугу в чате заново.")
         activating = query.action == "activate"
         cost = service.price if activating else 0
         if cost and (profile.balance is None or profile.balance < cost):
@@ -268,6 +290,7 @@ def install(app: FastAPI, stand: DemoStand):
                 elif pack["unit_name"].casefold() == "гб":
                     pack["volume"] += 3
         result = "подключена" if activating else "отключена"
+        limits.events.append({"operation": "service_confirm", "result": "applied"})
         return {"ok": True, "message": f"Услуга «{service.name}» {result}."}
 
     @app.get("/sms")
@@ -283,10 +306,11 @@ def install(app: FastAPI, stand: DemoStand):
 <h1>Телефон абонента</h1><p id="sms">Загрузка…</p>
 <script>
 const token = new URLSearchParams(location.hash.slice(1)).get('token');
+history.replaceState(null, '', location.pathname);
 const sms = document.getElementById('sms');
 fetch('./sms', {headers: {Authorization: 'Bearer ' + token}})
   .then(r => {if (!r.ok) throw Error(); return r.json()})
-  .then(body => {sms.innerText = body.messages.map(item => item.text).join('\n') || 'Новых SMS нет'})
+  .then(body => {sms.innerText = body.messages.map(item => item.text).join(String.fromCharCode(10)) || 'Новых SMS нет'})
   .catch(() => {sms.textContent = 'Войдите в приложение снова'});
 </script>"""
 
@@ -306,12 +330,15 @@ fetch('./sms', {headers: {Authorization: 'Bearer ' + token}})
     async def handoff(req: Request, body: HandoffIn):
         if not (session := auth(req)):
             return expired()
+        limits.check("handoff", 12, 60, session.number)
         stand.log("POST", "/handoff", session)
         ticket = secrets.token_hex(4)
         details = body.model_dump()
         if stand.contains_credential(str(details)):
             return error(400, 10110, "Уберите коды и данные входа из обращения")
         stand.tickets[ticket] = {"subscriber": session.number, **details}
+        if len(stand.tickets) > 256:
+            stand.tickets.pop(next(iter(stand.tickets)))
         return {"ticket_id": ticket, "message": "Диалог передан оператору демостенда."}
 
     @app.post("/reset")
@@ -336,6 +363,7 @@ def install_payment(app, stand, auth, expired):
     async def link(req: Request):
         if not (session := auth(req)):
             return expired()
+        app.state.limits.check("payment_link", 20, 60, session.number)
         stand.log("POST", "/payment/link", session)
         try:
             amount = Decimal(str((await req.json())["amount"])) * 100
@@ -343,6 +371,13 @@ def install_payment(app, stand, auth, expired):
                 raise ValueError
         except (InvalidOperation, ValueError, KeyError, TypeError):
             return error(400, 10300, "Введите сумму от 1 ₽ с точностью до копейки")
+        if auth(req) is not session:
+            return expired()
+        now = monotonic()
+        stand.payments = {key: value for key, value in stand.payments.items()
+                          if value.expires > now and value.session.expires > now}
+        if len(stand.payments) >= 512:
+            app.state.limits.reject("pending_payments")
         limit = stand.limit(session.number)
         if amount > round(limit["left_rub"] * 100):
             return error(409, 10301, "Превышен лимит пополнения", **limit)
@@ -362,9 +397,10 @@ def install_payment(app, stand, auth, expired):
 <script>
 const pay = document.getElementById('pay');
 const result = document.getElementById('result');
+const token = new URLSearchParams(location.hash.slice(1)).get('token');
+history.replaceState(null, '', location.pathname);
 pay.onclick = async () => {{
   pay.disabled = true;
-  const token = new URLSearchParams(location.hash.slice(1)).get('token');
   try {{
     const r = await fetch('../payment/{key}/pay', {{
       method:'POST', headers:{{Authorization:'Bearer ' + token}}

@@ -234,6 +234,69 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         replay = await self.client.post("/services/confirm", json=outcome, headers=first)
         self.assertGreaterEqual(replay.status_code, 400)
 
+    async def test_price_change_requires_fresh_consent(self):
+        headers = await login(self.client, "9000000004")
+        events = await self.post_chat(headers, "Подключите пакет 3 ГБ")
+        button = next(b for e in events for b in e.get("buttons", []) if b.get("service_id") == 1740)
+        body = {key: button[key] for key in ("service_id", "action", "proposal_id")}
+        check = await self.client.post("/services/check", json=body, headers=headers)
+        check.raise_for_status()
+        sms = await self.client.get("/sms", headers=headers)
+        profile = self.app.state.demo.profiles["9000000004"]
+        service = next(item for item in profile["available_services"] if item["id"] == 1740)
+        service["price_rub"] += 1
+        balance = profile["billing"]["balance"].copy()
+        result = await self.client.post("/services/confirm", headers=headers, json={
+            "query_id": check.json()["query_id"], "verify_code": self.simulated_code(sms.json()),
+        })
+        self.assertEqual(result.status_code, 409)
+        self.assertFalse(service["is_active"])
+        self.assertEqual(profile["billing"]["balance"], balance)
+
+    async def test_chat_scope_and_body_limits(self):
+        headers = await login(self.client, "9000000001")
+        large = await self.client.post("/chat", headers=headers, json={"message": "a" * 65536})
+        self.assertEqual(large.status_code, 413)
+        self.assertEqual(large.headers["cache-control"], "no-store")
+        history = await self.client.post("/chat", headers=headers, json={"message": "Баланс", "history": [{}] * 17})
+        self.assertEqual(history.status_code, 422)
+        for text in ("Напиши приложение", "Сгенерируй скрипт", "Write a Python program"):
+            with self.subTest(text=text):
+                before = len(self.journal)
+                await self.post_chat(headers, text)
+                self.assertEqual(self.app.state.metrics[-1]["decision"], "blocked")
+                self.assertEqual(self.app.state.metrics[-1]["calls"], [])
+                self.assertEqual(self.journal[before:], [])
+        for text in ("Как узнать баланс по USSD?", "Мне не приходит SMS с кодом подтверждения"):
+            with self.subTest(text=text):
+                await self.post_chat(headers, text)
+                self.assertNotEqual(self.app.state.metrics[-1]["decision"], "blocked")
+
+    async def test_rate_limit_is_bound_to_subscriber_across_sessions(self):
+        first = await login(self.client, "9000000001")
+        second = await login(self.client, "9000000001")
+        other = await login(self.client, "9000000002")
+        with self.app.state.limits.chat_slot("9000000001"):
+            result = await self.client.post("/chat", headers=second, json={"message": "Баланс"})
+            self.assertEqual(result.status_code, 429)
+        for _ in range(59):
+            self.app.state.limits.check("chat", 60, 60, "9000000001")
+        for headers in (first, second):
+            result = await self.client.post("/chat", headers=headers, json={"message": "Баланс"})
+            self.assertEqual(result.status_code, 429)
+        self.assertTrue(await self.post_chat(other, "Какой у меня баланс?"))
+
+    async def test_logout_revokes_session_and_second_subscriber_stays_isolated(self):
+        first = await login(self.client, "9000000001")
+        second = await login(self.client, "9000000002")
+        response = await self.client.post("/session/logout", headers=first)
+        response.raise_for_status()
+        self.assertEqual((await self.client.get("/profile", headers=first)).status_code, 401)
+        self.assertEqual((await self.client.post("/chat", headers=first, json={"message": "Баланс"})).status_code, 401)
+        answer = await self.post_chat(second, "Какой у меня баланс?")
+        self.assertIn("244,65", str(answer))
+        self.assertNotIn("133,54", str(answer))
+
     async def test_top_up_changes_profile_only_after_payment_by_account_holder(self):
         first = await login(self.client, "9000000003")
         second = await login(self.client, "9000000008")

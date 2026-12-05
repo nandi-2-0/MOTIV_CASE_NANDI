@@ -1,6 +1,6 @@
 // Тестовые абоненты стенда (пароль у всех: motiv2026). Номер 12 и 13 — ошибки входа.
-export const TEST_PASSWORD = 'motiv2026';
-export const TEST_USERS = [
+export const TEST_PASSWORD = process.env.REACT_APP_MOTIV_DEMO === '1' ? 'motiv2026' : '';
+export const TEST_USERS = process.env.REACT_APP_MOTIV_DEMO === '1' ? [
   ['9000000001', 'Белые списки'],
   ['9000000002', 'Период охлаждения SIM'],
   ['9000000003', 'Абонплата не списана'],
@@ -14,7 +14,7 @@ export const TEST_USERS = [
   ['9000000011', 'Платные подписки'],
   ['9000000012', 'Номер отключён (ошибка входа)'],
   ['9000000013', 'Корпоративный (ошибка входа)'],
-];
+] : [];
 
 export const fmtPhone = (m) => (m && m.length === 10
   ? `+7 ${m.slice(0, 3)} ${m.slice(3, 6)}-${m.slice(6, 8)}-${m.slice(8)}` : m || '');

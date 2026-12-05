@@ -1,9 +1,10 @@
 services:
   app:
     ports: !override
-      - "127.0.0.1:3001:80"
+      - "127.0.0.1:3001:8080"
 
   agent:
+    user: "${MOTIV_TRIAL_USER:-10001:10001}"
     ports: !reset []
     environment:
       MOTIV_DEEPSEEK_TEST: "1"
