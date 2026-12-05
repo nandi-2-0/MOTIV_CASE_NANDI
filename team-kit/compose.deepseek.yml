@@ -1,0 +1,15 @@
+services:
+  app:
+    ports: !override
+      - "127.0.0.1:3001:80"
+
+  agent:
+    ports: !reset []
+    environment:
+      MOTIV_DEEPSEEK_TEST: "1"
+    secrets:
+      - deepseek_api_key
+
+secrets:
+  deepseek_api_key:
+    file: ./.secrets/deepseek_api_key

@@ -1,14 +1,12 @@
 // Клиент стенда Мотива: вход (по образцу S-02), профиль, база знаний, действия с услугами.
-// Адрес стенда и доступ команды задаются при сборке (см. .env.example):
-//   REACT_APP_STAND_URL, REACT_APP_CLIENT_ID, REACT_APP_CLIENT_SECRET
+// В Compose /api обслуживает локальный демостенд. Доступ реальной команды хранится на сервере.
 // Токен абонента можно передать в адресе, как в WebView приложения: ?token=<access_token>
 
 // Пустая строка — стенд на том же адресе, что и приложение (демо-сборка на стенде: /app/).
 const RAW_URL = process.env.REACT_APP_STAND_URL;
 export const STAND_URL = (RAW_URL === undefined ? 'http://localhost:8080' : RAW_URL).replace(/\/$/, '');
-const CLIENT_ID = process.env.REACT_APP_CLIENT_ID || 'demo';
-const CLIENT_SECRET = process.env.REACT_APP_CLIENT_SECRET || 'demo';
 const KEY = 'motiv_stand_session';
+const DEMO = process.env.REACT_APP_MOTIV_DEMO === '1';
 
 // Ошибка стенда: { status, code, message } — тексты можно показывать абоненту.
 export class StandError extends Error {
@@ -58,7 +56,7 @@ async function tokenRequest(params) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      Authorization: 'Basic ' + btoa(`${CLIENT_ID}:${CLIENT_SECRET}`),
+      ...(DEMO ? { Authorization: 'Basic ' + btoa('demo:demo') } : {}),
     },
     body: new URLSearchParams(params).toString(),
   });
@@ -69,31 +67,40 @@ async function tokenRequest(params) {
 
 export async function login(msisdn, password) {
   const t = await tokenRequest({ grant_type: 'password', username: msisdn, password });
-  save({ access_token: t.access_token, refresh_token: t.refresh_token, msisdn: msisdnFromJwt(t.access_token) });
+  save({ access_token: t.access_token, refresh_token: t.refresh_token, msisdn: msisdnFromJwt(t.access_token) || msisdn });
   return session;
 }
 
 export function logout() {
+  const token = getToken();
   save(null);
+  if (DEMO && token) {
+    fetch(`${STAND_URL}/session/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+      .catch(() => {});
+  }
   if (new URLSearchParams(window.location.search).get('token')) window.location.search = '';
 }
 
 async function refresh() {
   if (!session || !session.refresh_token) throw new StandError(401, { message: 'Сессия истекла, войдите заново' });
-  const t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: session.refresh_token });
-  save({ ...session, access_token: t.access_token, refresh_token: t.refresh_token });
+  const previous = session;
+  const t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: previous.refresh_token });
+  if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
+  save({ ...previous, access_token: t.access_token, refresh_token: t.refresh_token });
 }
 
 async function call(path, { method = 'GET', body, query } = {}, retried = false) {
   if (!session) throw new StandError(401, { message: 'Нужно войти' });
+  const previous = session;
   const qs = query ? '?' + new URLSearchParams(query).toString() : '';
   const r = await fetch(`${STAND_URL}${path}${qs}`, {
     method,
-    headers: { Authorization: `Bearer ${session.access_token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    headers: { Authorization: `Bearer ${previous.access_token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401 && data.code === 10121 && !retried) {
+  if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
+  if (r.status === 401 && data.code === 10121 && method === 'GET' && !retried) {
     await refresh();
     return call(path, { method, body, query }, true);
   }
@@ -104,8 +111,9 @@ async function call(path, { method = 'GET', body, query } = {}, retried = false)
 // --- методы стенда ---
 export const getProfile = () => call('/profile');
 export const searchKb = (q, limit = 5) => call('/kb/search', { query: { q, limit } });
-export const checkService = (serviceId, action) =>
-  call('/services/check', { method: 'POST', body: { service_id: serviceId, action } });
+export const checkService = (serviceId, action, proposalId) =>
+  call('/services/check', { method: 'POST', body: { service_id: serviceId, action,
+    ...(DEMO ? { proposal_id: proposalId } : {}) } });
 export const confirmService = (queryId, code) =>
   call('/services/confirm', { method: 'POST', body: { query_id: queryId, verify_code: code } });
 export const handoff = (payload) => call('/handoff', { method: 'POST', body: payload });
@@ -117,9 +125,9 @@ export const createPaymentLink = (amount) => call('/payment/link', { method: 'PO
 // поэтому агенту токен в ссылку вставлять не нужно.
 export function withToken(url) {
   try {
-    const base = STAND_URL || window.location.origin;
+    const base = new URL(STAND_URL ? STAND_URL + '/' : '/', window.location.origin);
     const u = new URL(url, base);
-    if (u.origin === new URL(base, window.location.origin).origin && u.pathname.startsWith('/pay/') && !u.hash) {
+    if (u.origin === base.origin && u.pathname.startsWith(base.pathname + 'pay/') && !u.hash) {
       u.hash = `token=${encodeURIComponent(getToken() || '')}`;
     }
     return u.toString();

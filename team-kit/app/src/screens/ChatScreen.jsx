@@ -79,10 +79,12 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
 
     setBusy(true);
     setWaiting(true);
+    const token = getToken();
     let stepsId = null;
     const closeSteps = () => { if (stepsId) patch(stepsId, (m) => ({ ...m, done: true })); };
     try {
-      for await (const ev of runAgent({ message: text, history, token: getToken() })) {
+      for await (const ev of runAgent({ message: text, history, token })) {
+        if (token !== getToken()) break;
         setWaiting(false);
         if (!ev || !ev.type) continue;
         if (ev.type === 'status') {
@@ -133,7 +135,8 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
 
   const onServiceDone = (r) => {
     setSheet(null);
-    push({ role: 'assistant', system: true, text: `✅ ${r.message}` });
+    push({ role: 'assistant', system: true, text: r ? `✅ ${r.message}` :
+      'Проверьте состояние услуги и при необходимости запросите её в чате заново.' });
     onProfileChanged?.();
   };
 
