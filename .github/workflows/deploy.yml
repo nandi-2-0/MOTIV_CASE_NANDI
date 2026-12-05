@@ -68,5 +68,5 @@ jobs:
                 git fetch origin main
                 script=$(git show origin/main:team-kit/deploy/deploy.sh)
                 cd team-kit/deploy
-                printf "%s\n" "$script" | DEPLOY_REF=main bash -s
+                printf "%s\n" "$script" | PROBE_GIGACHAT=1 DEPLOY_REF=main bash -s
               '

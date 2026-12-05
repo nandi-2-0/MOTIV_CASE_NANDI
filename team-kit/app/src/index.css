@@ -348,6 +348,10 @@ button { font-family: inherit; }
 .send-btn { flex: 0 0 auto; width: 44px; height: 44px; border-radius: 12px; border: none; background: var(--orange); color: #fff; display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .send-btn:disabled { background: var(--track); cursor: default; }
 .send-btn svg { width: 20px; height: 20px; }
+.voice-btn { flex: 0 0 44px; height: 44px; display: grid; place-items: center; border: 1px solid var(--track); border-radius: 12px; background: var(--inner); color: #fff; cursor: pointer; }
+.voice-btn[aria-pressed="true"] { border-color: var(--orange); color: var(--orange); }
+.voice-btn svg { width: 20px; height: 20px; }
+.voice-error { margin: 0; padding: 6px 14px; color: var(--muted); font-size: 13px; }
 
 /* --- Диагностика «не работает интернет»: шаги + песочные часы --- */
 .diag-steps { background: var(--inner); border: 1px solid var(--track); border-radius: 14px; padding: 12px 14px; margin: 4px 0 8px; max-width: 80%; }

@@ -44,3 +44,31 @@ docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
 curl -fsS --retry 12 --retry-delay 2 --retry-all-errors \
   http://127.0.0.1:3011/api/health | grep -q '"stand":"official_read_only"'
 echo "Official API ready on port 3011"
+
+if [[ "${PROBE_GIGACHAT:-0}" == 1 ]]; then
+  docker compose -f docker-compose.prod.yml exec -T agent python - <<'PY'
+import asyncio
+from pathlib import Path
+
+import httpx
+
+from backend.gigachat import GigaChatTrial
+
+
+async def probe():
+    key = Path("/run/secrets/gigachat_api_key").read_text().strip()
+    model = GigaChatTrial(key, "/run/secrets/gigachat_ca")
+    async with httpx.AsyncClient(verify=model.ssl_context, timeout=8, trust_env=False) as client:
+        try:
+            await model.authorize(client)
+        except httpx.HTTPStatusError as exc:
+            print(f"GigaChat OAuth: HTTP {exc.response.status_code}")
+        except httpx.RequestError as exc:
+            print(f"GigaChat OAuth: {type(exc).__name__}")
+        else:
+            print("GigaChat OAuth: success")
+
+
+asyncio.run(probe())
+PY
+fi
