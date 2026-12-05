@@ -1,0 +1,167 @@
+[
+  {
+    "intent": "internet",
+    "route": "self",
+    "text": "С утра страницы не открываются, на счёте вроде были деньги."
+  },
+  {
+    "intent": "internet",
+    "route": "self",
+    "text": "Второй час ничего не грузит, мобильные данные включены."
+  },
+  {
+    "intent": "tariff",
+    "route": "self",
+    "text": "Подскажите, какой тариф действует на моём номере."
+  },
+  {
+    "intent": "tariff",
+    "route": "self",
+    "text": "Где посмотреть название моего плана по тарифу?"
+  },
+  {
+    "intent": "no_signal",
+    "route": "self",
+    "text": "В доме совсем не ловит, звонки не проходят."
+  },
+  {
+    "intent": "no_signal",
+    "route": "self",
+    "text": "Привет, телефон пишет «нет сети», помогите."
+  },
+  {
+    "intent": "charge",
+    "route": "self",
+    "text": "Что за списание в истории расходов вчера?"
+  },
+  {
+    "intent": "charge",
+    "route": "handoff",
+    "text": "Я не согласен со списанием, хочу вернуть платёж."
+  },
+  {
+    "intent": "payment_missing",
+    "route": "handoff",
+    "text": "Вечером пополнила счёт, платёж не зачислился."
+  },
+  {
+    "intent": "payment_missing",
+    "route": "handoff",
+    "text": "Пополнение было по карте, но платёж не поступил."
+  },
+  {
+    "intent": "number_block",
+    "route": "handoff",
+    "text": "Что нужно, чтобы разблокировать симку?"
+  },
+  {
+    "intent": "number_block",
+    "route": "handoff",
+    "text": "Потерял телефон, заблокируйте мой номер, пожалуйста."
+  },
+  {
+    "intent": "slow_internet",
+    "route": "self",
+    "text": "Видео еле грузит, раньше всё было нормально."
+  },
+  {
+    "intent": "slow_internet",
+    "route": "self",
+    "text": "Интернет тормозит даже на улице."
+  },
+  {
+    "intent": "change_tariff",
+    "route": "handoff",
+    "text": "Хочу сменить тариф на более дешёвый."
+  },
+  {
+    "intent": "change_tariff",
+    "route": "handoff",
+    "text": "Можно перейти на другой тариф?"
+  },
+  {
+    "intent": "deactivate",
+    "route": "self",
+    "text": "Отключите «Доступный интернет», пожалуйста."
+  },
+  {
+    "intent": "deactivate",
+    "route": "clarify",
+    "text": "Уберите платную услугу, название не знаю."
+  },
+  {
+    "intent": "roaming",
+    "route": "self",
+    "text": "Нужно узнать, как работает роуминг в поездке."
+  },
+  {
+    "intent": "roaming",
+    "route": "self",
+    "text": "Уезжаю за границу, как проверить связь?"
+  },
+  {
+    "intent": "modem",
+    "route": "self",
+    "text": "Как настроить режим модема на телефоне?"
+  },
+  {
+    "intent": "modem",
+    "route": "self",
+    "text": "Никак не найду настройки точки доступа, подскажите."
+  },
+  {
+    "intent": "fee_date",
+    "route": "self",
+    "text": "Когда будет следующее списание абонплаты?"
+  },
+  {
+    "intent": "fee_date",
+    "route": "self",
+    "text": "Подскажите дату ближайшего списания по тарифу."
+  },
+  {
+    "intent": "quota",
+    "route": "self",
+    "text": "Похоже, трафик закончился раньше срока."
+  },
+  {
+    "intent": "quota",
+    "route": "self",
+    "text": "Как узнать остаток трафика на месяц?"
+  },
+  {
+    "intent": "activate",
+    "route": "self",
+    "text": "Добавьте 3 ГБ до конца месяца, если можно."
+  },
+  {
+    "intent": "activate",
+    "route": "self",
+    "text": "Хочу подключить дополнительный пакет."
+  },
+  {
+    "intent": "balance",
+    "route": "self",
+    "text": "Проверьте, пожалуйста, сколько денег на моём счёте."
+  },
+  {
+    "intent": "balance",
+    "route": "self",
+    "text": "Где посмотреть текущий баланс номера?"
+  },
+  {
+    "intent": "unknown",
+    "route": "clarify",
+    "text": "Здравствуйте, Мария"
+  },
+  {
+    "intent": "unknown",
+    "route": "clarify",
+    "text": "Специалист"
+  },
+  {
+    "intent": "unknown",
+    "route": "clarify",
+    "text": "Можно узнать, какая сейчас погода?"
+  }
+]

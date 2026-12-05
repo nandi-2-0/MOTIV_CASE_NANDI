@@ -1,0 +1,140 @@
+{
+  "version": "motiv-demo-1",
+  "sources": [
+    {
+      "id": "demo-billing",
+      "intent": "demo_billing",
+      "title": "История списаний",
+      "text": "Откройте историю расходов и сравните дату, сумму и назначение операций. Одинаковая сумма не означает повторного списания."
+    },
+    {
+      "id": "demo-tariff",
+      "intent": "demo_tariff",
+      "title": "Условия тарифа",
+      "text": "Откройте раздел тарифов в приложении. В карточке тарифа указаны условия, которые нужно проверить перед переходом."
+    },
+    {
+      "id": "demo-data-exhausted",
+      "intent": "demo_data_exhausted",
+      "title": "Остаток пакета",
+      "text": "Проверьте остаток мобильного интернета и дату обновления пакета в приложении."
+    },
+    {
+      "id": "demo-buy-data",
+      "intent": "demo_buy_data",
+      "title": "Дополнительный интернет",
+      "text": "В приложении откройте раздел дополнительных пакетов. Перед подключением проверьте доступный объём, стоимость и срок действия."
+    },
+    {
+      "id": "demo-refund",
+      "intent": "demo_billing",
+      "title": "Спорное списание",
+      "text": "Спор о списании и решение о возврате рассматривает оператор.",
+      "answerable": false
+    },
+    {
+      "id": "demo-identity",
+      "intent": "demo_unlock",
+      "title": "Восстановление доступа",
+      "text": "Оператор проверяет личность владельца перед восстановлением доступа.",
+      "answerable": false
+    }
+  ],
+  "entities": [
+    {
+      "id": "tariff",
+      "kind": "tariff",
+      "aliases": [
+        "тариф"
+      ],
+      "source_ids": [
+        "demo-tariff"
+      ]
+    },
+    {
+      "id": "data-quota",
+      "kind": "condition",
+      "aliases": [
+        "остат",
+        "обновл",
+        "законч",
+        "исчерп"
+      ],
+      "source_ids": [
+        "demo-data-exhausted"
+      ]
+    },
+    {
+      "id": "extra-data",
+      "kind": "service",
+      "aliases": [
+        "докуп",
+        "дополнительн пакет",
+        "дополнительн интернет"
+      ],
+      "source_ids": [
+        "demo-buy-data"
+      ]
+    },
+    {
+      "id": "billing",
+      "kind": "procedure",
+      "aliases": [
+        "списан",
+        "расход"
+      ],
+      "source_ids": [
+        "demo-billing"
+      ]
+    },
+    {
+      "id": "refund",
+      "kind": "procedure",
+      "aliases": [
+        "возврат"
+      ],
+      "source_ids": [
+        "demo-refund"
+      ]
+    },
+    {
+      "id": "identity",
+      "kind": "procedure",
+      "aliases": [
+        "разблок",
+        "восстановл доступ"
+      ],
+      "source_ids": [
+        "demo-identity"
+      ]
+    }
+  ],
+  "relations": [
+    {
+      "origin": "tariff",
+      "target": "data-quota",
+      "kind": "see_also",
+      "source_ids": [
+        "demo-tariff",
+        "demo-data-exhausted"
+      ]
+    },
+    {
+      "origin": "data-quota",
+      "target": "extra-data",
+      "kind": "see_also",
+      "source_ids": [
+        "demo-data-exhausted",
+        "demo-buy-data"
+      ]
+    },
+    {
+      "origin": "billing",
+      "target": "refund",
+      "kind": "has_procedure",
+      "source_ids": [
+        "demo-refund"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+/enigma-prompts/
+/enigma-work/
+/.local/
+/.venv/
+.env
+__pycache__/

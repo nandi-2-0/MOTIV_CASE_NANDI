@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="referrer" content="no-referrer">
+  <title>Поддержка · МОТИВ</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">МОТИВ</div>
+      <h1>Поддержка</h1>
+      <div id="demo" hidden>
+        <label for="profile">Тестовый абонент</label>
+        <select id="profile"></select>
+      </div>
+    </header>
+    <main id="conversation" aria-label="Диалог" tabindex="0">
+      <section id="intro">
+        <h2>Чем помочь?</h2>
+        <p>Проверю работу интернета, объясню списание или покажу ваш тариф.</p>
+        <div class="quick">
+          <button type="button" data-topic="Не работает интернет">Интернет</button>
+          <button type="button" data-topic="За что списали деньги?">Списания</button>
+          <button type="button" data-topic="Какой у меня тариф?">Тариф</button>
+        </div>
+      </section>
+      <div id="messages"></div>
+      <p id="status" role="status" aria-live="polite"></p>
+    </main>
+    <form id="composer">
+      <label class="sr" for="question">Написать сообщение</label>
+      <input id="question" type="text" placeholder="Написать сообщение" maxlength="4000" autocomplete="off">
+      <button id="send" class="primary" type="submit" disabled>Отправить</button>
+    </form>
+  </div>
+</body>
+</html>
