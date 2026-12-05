@@ -157,7 +157,7 @@ export const resetSubscriber = () => call('/reset', { method: 'POST' });
 export const createPaymentLink = (amount) => call('/payment/link', { method: 'POST', body: { amount } });
 
 /** Запросы к API агента (история обращений), не к STAND_URL. */
-async function agentCall(path) {
+async function agentCall(path, { method = 'GET' } = {}) {
   if (!session) throw new StandError(401, { message: 'Нужно войти' });
   const base = AGENT_BASE;
   if (!base) {
@@ -165,6 +165,7 @@ async function agentCall(path) {
   }
   const previous = session;
   const r = await fetch(`${base}${path}`, {
+    method,
     headers: { Authorization: `Bearer ${previous.access_token}`, Accept: 'application/json' },
   });
   const data = await r.json().catch(() => ({}));
@@ -177,6 +178,8 @@ async function agentCall(path) {
 export const listAppeals = () => agentCall('/appeals');
 /** GET /appeals/:id на агенте. */
 export const getAppeal = (id) => agentCall(`/appeals/${encodeURIComponent(id)}`);
+/** POST /appeals/close — закрыть текущий чат как отдельное обращение. */
+export const closeAppeal = () => agentCall('/appeals/close', { method: 'POST' });
 
 // Ссылки на оплату открываются с токеном абонента во фрагменте (как «телефон абонента»): приложение добавляет его само,
 // поэтому агенту токен в ссылку вставлять не нужно.

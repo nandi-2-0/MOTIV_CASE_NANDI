@@ -49,15 +49,37 @@ class AppealsStoreTests(unittest.IsolatedAsyncioTestCase):
         results = listed.json()["results"]
         self.assertEqual(len(results), 1)
         self.assertIn("баланс", results[0]["title"].casefold())
-        self.assertEqual(results[0]["status"], "answered")
+        self.assertEqual(results[0]["status"], "open")
+
+        closed = await self.client.post("/appeals/close", headers=headers)
+        self.assertEqual(closed.status_code, 200)
+        self.assertEqual(closed.json()["closed"]["status"], "answered")
 
         detail = await self.client.get(f"/appeals/{results[0]['id']}", headers=headers)
         self.assertEqual(detail.status_code, 200)
         body = detail.json()
+        self.assertEqual(body["status"], "answered")
         roles = [m["role"] for m in body["messages"]]
         self.assertEqual(roles[0], "user")
         self.assertIn("assistant", roles)
         self.assertTrue(any("Баланс" in m["text"] for m in body["messages"] if m["role"] == "assistant"))
+
+    async def test_close_starts_new_appeal(self):
+        headers = await login(self.client, "9000000001")
+        await self.client.post(
+            "/chat", headers=headers,
+            json={"message": "Какой у меня баланс?", "history": []},
+        )
+        await self.client.post("/appeals/close", headers=headers)
+        await self.client.post(
+            "/chat", headers=headers,
+            json={"message": "Сколько у меня осталось ГБ?", "history": []},
+        )
+        listed = await self.client.get("/appeals", headers=headers)
+        results = listed.json()["results"]
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["status"], "open")
+        self.assertEqual(results[1]["status"], "answered")
 
     async def test_appeals_isolated_per_subscriber(self):
         first = await login(self.client, "9000000001")

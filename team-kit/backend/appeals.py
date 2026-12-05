@@ -27,7 +27,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from .orm import AppealRow
 
 
-OPEN_WINDOW_SEC = 30 * 60
+# Открытое обращение «зависает», если клиент ушёл без закрытия — тогда следующее сообщение
+# всё равно начнёт новое обращение (страховка от бесконечного open).
+STALE_OPEN_SEC = 24 * 60 * 60
 MAX_APPEALS_PER_SUBSCRIBER = 50
 MAX_MESSAGES_PER_APPEAL = 80
 MAX_TITLE_LEN = 120
@@ -234,15 +236,24 @@ class AppealStore:
 
         with self._lock:
             with self.session() as db:
+                # Одно открытое обращение = один чат. После выхода/очистки его закрывают.
                 row = db.scalars(
                     select(AppealRow)
-                    .where(AppealRow.msisdn == msisdn, AppealRow.status != "handed_off")
+                    .where(AppealRow.msisdn == msisdn, AppealRow.status == "open")
                     .order_by(AppealRow.updated_at.desc())
                     .limit(1)
                 ).first()
                 appeal = None
-                if row is not None and (now - float(row.touched_at or 0)) <= OPEN_WINDOW_SEC:
+                if row is not None and (now - float(row.touched_at or 0)) <= STALE_OPEN_SEC:
                     appeal = _row_to_appeal(row)
+                elif row is not None:
+                    # Протухший open — закрываем, чтобы не склеивать со следующим чатом.
+                    stale = _row_to_appeal(row)
+                    stale.status = "handed_off" if stale.ticket_id else "answered"
+                    stale.updated_at = stamp
+                    stale.touched_at = now
+                    _apply_appeal(row, stale)
+                    row = None
 
                 if appeal is None:
                     appeal = Appeal(
@@ -271,10 +282,9 @@ class AppealStore:
                     appeal.ticket_id = ticket_id
                 appeal.updated_at = stamp
                 appeal.touched_at = now
+                # Пока клиент в чате — оставляем open; закрытие — POST /appeals/close.
                 if handed or ticket_id:
                     appeal.status = "handed_off"
-                elif replies:
-                    appeal.status = "answered"
                 else:
                     appeal.status = "open"
 
@@ -294,6 +304,32 @@ class AppealStore:
 
                 db.commit()
                 return appeal
+
+    def close_open(self, msisdn: str) -> dict | None:
+        """Закрыть текущий чат: open → answered (или удалить пустое). Следующий чат — новое обращение."""
+        stamp = _now_iso()
+        now = time()
+        with self._lock:
+            with self.session() as db:
+                row = db.scalars(
+                    select(AppealRow)
+                    .where(AppealRow.msisdn == msisdn, AppealRow.status == "open")
+                    .order_by(AppealRow.updated_at.desc())
+                    .limit(1)
+                ).first()
+                if row is None:
+                    return None
+                appeal = _row_to_appeal(row)
+                if not appeal.messages:
+                    db.delete(row)
+                    db.commit()
+                    return None
+                appeal.status = "handed_off" if appeal.ticket_id else "answered"
+                appeal.updated_at = stamp
+                appeal.touched_at = now
+                _apply_appeal(row, appeal)
+                db.commit()
+                return appeal.summary()
 
     def list_for(self, msisdn: str) -> list[dict]:
         with self._lock:
@@ -315,7 +351,7 @@ class AppealStore:
 
 
 def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> AppealStore | None:
-    """GET /appeals и GET /appeals/{id}. Без MOTIV_DATABASE_URL маршруты не ставятся."""
+    """GET /appeals, GET /appeals/{id}, POST /appeals/close. Без MOTIV_DATABASE_URL маршруты не ставятся."""
     if store is None:
         if not (os.getenv("MOTIV_DATABASE_URL") or "").strip():
             return None
@@ -335,6 +371,12 @@ def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> Appeal
     async def list_appeals(request: Request):
         session = _session(request)
         return {"results": store.list_for(session.number)}
+
+    @app.post("/appeals/close")
+    async def close_appeal(request: Request):
+        session = _session(request)
+        closed = store.close_open(session.number)
+        return {"closed": closed}
 
     @app.get("/appeals/{appeal_id}")
     async def get_appeal(appeal_id: str, request: Request):

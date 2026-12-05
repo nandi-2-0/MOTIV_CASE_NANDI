@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import useDictation from '../useDictation';
 import { runAgent } from '../agent';
-import { getToken, handoff, withToken } from '../stand';
+import { closeAppeal, getToken, handoff, withToken } from '../stand';
 import { IconBack, IconBot, IconSend, IconCopy, IconCheck } from '../icons';
 import FoxJumping from '../components/FoxJumping';
 import ServiceSheet from '../components/ServiceSheet';
@@ -190,17 +190,29 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
     setTimeout(() => setCopiedId(null), 1500);
   };
 
+  const finishAppeal = () => {
+    // Закрываем текущий чат в «Мои обращения», чтобы следующий диалог стал новым.
+    closeAppeal().catch(() => {});
+  };
+
   const clear = () => {
     stopVoice();
+    finishAppeal();
     setMessages([]);
     setPersona('assistant');
     setDraftMessage('');
   };
 
+  const leave = () => {
+    stopVoice();
+    finishAppeal();
+    onBack();
+  };
+
   return (
     <>
       <div className="conv">
-        <button className="conv-back" onClick={onBack} aria-label="Назад"><IconBack /></button>
+        <button className="conv-back" onClick={leave} aria-label="Назад"><IconBack /></button>
         <div className="conv-av">
           <img src={`${process.env.PUBLIC_URL}/${persona === 'operator' ? 'operator.jpg' : 'assistent.jpg'}`} alt="" />
         </div>
