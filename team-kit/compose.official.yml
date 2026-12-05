@@ -3,10 +3,12 @@ services:
     build:
       args:
         MOTIV_READ_ONLY: "1"
+        REACT_APP_MOTIV_DEMO: "0"
     ports: !override
-      - "127.0.0.1:3003:80"
+      - "127.0.0.1:3003:8080"
 
   agent:
+    user: "${MOTIV_OFFICIAL_USER:-0:0}"
     ports: !reset []
     environment:
       MOTIV_DEMO: "0"

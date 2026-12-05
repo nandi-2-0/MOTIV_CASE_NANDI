@@ -51,6 +51,9 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         return httpx.Response(200, json={"results": self.kb_results})
 
     async def test_login_balances_and_knowledge_follow_bound_sessions(self):
+        health = await self.client.get("/health")
+        health.raise_for_status()
+        self.assertEqual(health.json(), {"ok": True, "demo": False, "stand": "official_read_only"})
         first = await login(self.client, "9000000001")
         second = await login(self.client, "9000000002")
         self.assertNotIn("remote-", str(first))

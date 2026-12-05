@@ -1,15 +1,21 @@
 services:
   app:
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     build:
       context: ./app
       args:
         MOTIV_READ_ONLY: "1"
-    ports: ["127.0.0.1:3011:80"]
+        REACT_APP_MOTIV_DEMO: "0"
+    ports: ["127.0.0.1:3011:8080"]
     depends_on:
       - agent
     restart: unless-stopped
 
   agent:
+    # Действующий сервер монтирует файлы ключей с режимом 0600 владельца хоста.
+    user: "0:0"
+    security_opt: ["no-new-privileges:true"]
     build:
       context: .
       dockerfile: backend/Dockerfile

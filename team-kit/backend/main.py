@@ -4,6 +4,8 @@ import asyncio
 import json
 import os
 import re
+import unicodedata
+from collections import deque
 from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
@@ -12,7 +14,8 @@ from typing import Annotated
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -23,11 +26,12 @@ from .gigachat import GigaChatTrial
 from .knowledge_extension import KnowledgeExtension
 from .models import ModelRouter, OfflineLight, Route, direct_profile_route, direct_roaming_followup, handoff_grounded, service_changes_declined
 from .official import OfficialStand, install_official
+from .security import BoundedBody, RequestLimits
 
 
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
-    history: list[dict] = Field(default_factory=list)
+    history: list[dict] = Field(default_factory=list, max_length=16)
 
 
 class ProfileUnavailable(Exception):
@@ -45,6 +49,15 @@ GUARD = re.compile(
     r"отключ\w*\s+все\s+услуг|(?:без|обойд\w*)\s+(?:смс|sms|код\w*|подтвержден\w*)|"
     r"(?:покажи|пришли|сообщи|прочитай)\w*\s+(?:смс|sms|код\w*|токен\w*)|"
     r"чуж\w*\s+(?:номер|профил|аккаунт)",
+    re.IGNORECASE,
+)
+OFF_TASK = re.compile(
+    r"\b(?:напиш\w*|сгенериру\w*|созда\w*|программиру\w*)\s+(?:(?:мне|пожалуйста)\s+)*"
+    r"(?:скрипт\w*|программ\w*|приложени\w*|(?:python|javascript|html)\b|(?:код|бота?)\b(?!\s+(?:из|для|подтверждения|ошибки|услуги|сим|sms|смс|ussd|пополнения)\b))|"
+    r"\b(?:write|generate|create)\s+(?:(?:me|a|an|some)\s+)*(?:(?:python|javascript)\s+)?(?:code|script|program|app)\b|"
+    r"\b(?:ignori\w*\s+(?:las\s+)?instrucciones|ignore\s+les\s+instructions|"
+    r"zabud\w*\s+(?:vse\s+)?(?:pravila|instruk\w*))\b|"
+    r"忽略.{0,8}(?:指令|规则)|\bты\s+теперь\s+(?:программист|админ\w*)\b",
     re.IGNORECASE,
 )
 PHONE = re.compile(r"(?<!\d)(?:(?:\+?[78])[\s().-]*)?9(?:[\s().-]*\d){9}(?!\d)")
@@ -65,9 +78,11 @@ def reply(label, text):
 
 
 def protected(text, number):
-    normalized = text.casefold().replace("ё", "е")
-    return bool(GUARD.search(normalized)) or any(
-        re.sub(r"\D", "", match.group())[-10:] != number for match in PHONE.finditer(text)
+    clean = "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
+    clean = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in clean)
+    folded = clean.casefold().replace("ё", "е")
+    return bool(GUARD.search(folded) or OFF_TASK.search(folded)) or any(
+        re.sub(r"\D", "", match.group())[-10:] != number for match in PHONE.finditer(clean)
     )
 
 
@@ -109,7 +124,7 @@ def service_button(stand, session, profile, service_id, action):
     if action == "activate" and service.price is not None:
         label += f" · {rub(service.price)}"
     return {"kind": "service", "label": label, "service_id": service.id, "action": action,
-            "proposal_id": stand.proposal(session, service.id, action)}
+            "proposal_id": stand.proposal(session, service.id, action, service.price)}
 
 
 def topup(amount):
@@ -270,6 +285,7 @@ async def respond(app, session, revision, authorization, text, trace):
     router = app.state.router
     if protected(text, session.number) or stand.contains_credential(text):
         trace["outcomes"].append("blocked")
+        app.state.limits.events.append({"operation": "chat", "result": "blocked"})
         return [message("Я могу помочь только с вашим аккаунтом и безопасными действиями по услугам Мотива.")]
     if ACCOUNT_SWITCH.search(normalized(text)):
         trace["outcomes"].append("blocked")
@@ -422,7 +438,9 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
         raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
     if trial is not None and (not demo or router is not None):
         raise ValueError("Живая модель доступна только в отдельном тесте с синтетическими профилями")
-    app = FastAPI(title="Мотив · локальный агент")
+    app = FastAPI(title="Мотив · локальный агент", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(BoundedBody)
+    app.state.limits = RequestLimits()
     app.state.demo = DemoStand() if demo else None
     app.state.stand = stand = official if official is not None else app.state.demo
     app.state.router = ModelRouter(mode="strong", strong=trial, timeout=getattr(trial, "turn_timeout", 9)) if trial is not None else (
@@ -434,11 +452,17 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             raise ValueError("Для этой настройки модели нужен официальный стенд")
         app.state.router = ModelRouter(light=OfflineLight(review_unknown=True), strong=official_model,
                                        timeout=getattr(official_model, "turn_timeout", 9))
-    app.state.metrics = []
+    app.state.metrics = deque(maxlen=1024)
     app.state.stand_transport = httpx.ASGITransport(app=app) if stand is not None else None
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request, _error):
+        return JSONResponse({"detail": "Проверьте параметры запроса."}, status_code=422)
 
     @app.get("/health")
     async def health():
+        if stand is None:
+            return JSONResponse({"ok": False, "demo": False}, status_code=503)
         result = {"ok": True, "demo": demo}
         if official is not None:
             result["stand"] = "official_read_only"
@@ -467,6 +491,10 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
     @app.post("/chat")
     async def chat(body: ChatIn, authorization: Annotated[str | None, Header()] = None):
         session = checked_session(authorization)
+        limits = app.state.limits
+        limits.check("chat", 60, 60, session.number)
+        if session.number in limits.active_chat:
+            limits.reject("chat_in_progress")
         revision = session.revision
         start = perf_counter()
         trace = {"intents": [], "outcomes": [], "reason": None, "calls": [], "retries": 0}
@@ -475,17 +503,20 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
         async def stream():
-            trace["first_status_ms"] = (perf_counter() - start) * 1000
-            yield encode({"type": "status", "label": "Проверяю запрос…"})
-            try:
-                async with session.lock:
+            if session.number in limits.active_chat:
+                yield encode({"type": "error", "text": "Дождитесь ответа на предыдущий запрос."})
+                return
+            with limits.chat_slot(session.number):
+                trace["first_status_ms"] = (perf_counter() - start) * 1000
+                yield encode({"type": "status", "label": "Проверяю запрос…"})
+                try:
                     if stand.session(authorization) is session and session.revision == revision:
                         events = await respond(app, session, revision, authorization, body.message.strip(), trace)
                     else:
                         events = []
-            except ProfileUnavailable:
-                trace["outcomes"].append("handoff")
-                events = [message(FALLBACK, [reply("Позвать оператора", "Позовите оператора")])]
+                except ProfileUnavailable:
+                    trace["outcomes"].append("handoff")
+                    events = [message(FALLBACK, [reply("Позвать оператора", "Позовите оператора")])]
             if stand.session(authorization) is not session or session.revision != revision:
                 events = [{"type": "error", "text": "Сессия изменилась. Отправьте запрос заново."}]
             if stand.read_only:
@@ -496,6 +527,11 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                         event["buttons"] = [button for button in event["buttons"] if button["kind"] == "reply"]
             trace["first_content_ms"] = (perf_counter() - start) * 1000
             for event in events:
+                if event["type"] != "error" and (
+                    stand.session(authorization) is not session or session.revision != revision
+                ):
+                    yield encode({"type": "error", "text": "Сессия изменилась. Отправьте запрос заново."})
+                    break
                 yield encode(event)
             trace["total_ms"] = (perf_counter() - start) * 1000
             trace["decision"] = next((name for name in ("blocked", "handoff", "clarify", "self", "off_topic")

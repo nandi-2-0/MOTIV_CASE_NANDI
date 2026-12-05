@@ -39,7 +39,18 @@ git reset --hard "origin/$REF"
 chmod +x "$APP/deploy/deploy.sh" "$APP/deploy/cron-deploy.sh" 2>/dev/null || true
 
 cd "$APP"
-docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
+compose=(docker compose -f docker-compose.prod.yml)
+"${compose[@]}" build
+"${compose[@]}" run --rm --no-deps agent python -c '
+from backend.main import from_env
+from fastapi.testclient import TestClient
+
+with TestClient(from_env()) as client:
+    response = client.get("/health")
+    if response.status_code != 200 or response.json().get("stand") != "official_read_only":
+        raise SystemExit("Новый образ не готов к запуску официального API.")
+'
+"${compose[@]}" up -d --no-build --remove-orphans
 
 curl -fsS --retry 12 --retry-delay 2 --retry-all-errors \
   http://127.0.0.1:3011/api/health | grep -q '"stand":"official_read_only"'
