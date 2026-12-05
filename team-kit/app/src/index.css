@@ -553,3 +553,86 @@ button { font-family: inherit; }
 
 .presets { display: flex; gap: 8px; flex-wrap: wrap; }
 .presets .btn-ghost { flex: 1; padding: 9px 6px; font-size: 14px; }
+
+/* ---------- APPEALS (Мои обращения) ---------- */
+.appeal-topbar { justify-content: center; }
+.appeal-back {
+  position: absolute; left: 12px; top: 50%; transform: translateY(-50%);
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 36px; height: 36px; border: none; border-radius: 10px;
+  background: transparent; color: #fff; cursor: pointer; padding: 0;
+}
+.appeal-back:hover { background: rgba(255, 255, 255, 0.06); }
+.appeal-status {
+  margin: 8px 16px; padding: 16px; border-radius: 14px;
+  background: var(--card); color: var(--muted); font-size: 14px; line-height: 1.4;
+}
+.appeal-status-err { color: #ffb4a8; }
+.appeal-retry {
+  display: block; margin-top: 10px; border: none; border-radius: 10px;
+  background: var(--orange); color: #fff; font: inherit; font-weight: 600;
+  padding: 10px 14px; cursor: pointer;
+}
+.appeal-empty {
+  display: flex; flex-direction: column; align-items: center; text-align: center;
+  gap: 8px; padding: 48px 24px 24px; color: var(--muted);
+}
+.appeal-empty-ic {
+  width: 56px; height: 56px; border-radius: 16px; margin-bottom: 6px;
+  background: var(--card); color: var(--orange);
+  display: flex; align-items: center; justify-content: center;
+}
+.appeal-empty-tt { font-size: 17px; font-weight: 700; color: #fff; }
+.appeal-empty-sub { font-size: 13px; max-width: 240px; line-height: 1.4; }
+.appeal-list { display: flex; flex-direction: column; gap: 8px; padding: 0 16px 24px; }
+.appeal-item {
+  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
+  background: var(--card); border: none; border-radius: 14px; padding: 14px;
+  color: #fff; font-family: inherit; cursor: pointer;
+}
+.appeal-item-main { flex: 1 1 auto; min-width: 0; }
+.appeal-item-row { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 4px; }
+.appeal-item-tt {
+  flex: 1 1 auto; min-width: 0; font-size: 15px; font-weight: 700; line-height: 1.3;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.appeal-badge {
+  flex: 0 0 auto; padding: 3px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; line-height: 1.2; white-space: nowrap;
+  background: rgba(255, 255, 255, 0.08); color: var(--muted);
+}
+.appeal-badge.status-open { background: rgba(243, 112, 33, 0.16); color: var(--orange); }
+.appeal-badge.status-answered { background: rgba(33, 160, 56, 0.16); color: #6dce7a; }
+.appeal-badge.status-handed_off { background: rgba(120, 160, 255, 0.16); color: #9bb6ff; }
+.appeal-item-preview {
+  font-size: 13px; color: var(--muted); line-height: 1.35;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.appeal-item-meta {
+  display: flex; gap: 12px; margin-top: 8px;
+  font-size: 12px; color: var(--muted2);
+}
+.appeal-detail-head { padding: 0 16px 12px; }
+.appeal-detail-tt { font-size: 18px; font-weight: 700; line-height: 1.3; margin-bottom: 8px; }
+.appeal-detail-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.appeal-detail-date { font-size: 12px; color: var(--muted2); }
+.appeal-ticket { margin-top: 10px; font-size: 13px; color: var(--muted); }
+.appeal-thread {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 4px 16px 28px;
+}
+.appeal-bubble {
+  max-width: 88%; padding: 12px 14px; border-radius: 16px;
+  background: var(--recv); color: #e8e8e8; font-size: 14px; line-height: 1.45;
+  white-space: pre-wrap; word-break: break-word;
+}
+.appeal-bubble.out {
+  align-self: flex-end; background: var(--sent); border-top-right-radius: 5px;
+}
+.appeal-bubble.in { align-self: flex-start; border-top-left-radius: 5px; }
+.appeal-bubble.err { border: 1px solid #7a3b2b; }
+.appeal-bubble.sys { background: var(--inner); border: 1px solid var(--track); }
+.appeal-bubble-t {
+  display: block; margin-top: 6px; font-size: 11px; color: var(--muted2);
+}
