@@ -28,6 +28,18 @@ let session = load();
 
 function load() {
   try {
+    // Очищаем адрес до обращения к хранилищу и любого раннего возврата.
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('token')) {
+      const urlToken = url.searchParams.get('token');
+      url.searchParams.delete('token');
+      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+      try {
+        window.sessionStorage.removeItem(KEY);
+        window.sessionStorage.setItem(STAND_KEY, STAND_URL);
+      } catch (e) { /* хранилище недоступно — токен остаётся в памяти */ }
+      return urlToken ? { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true } : null;
+    }
     // Сменили стенд (хакатон ↔ локальный агент) — старая сессия недействительна.
     const savedStand = window.sessionStorage.getItem(STAND_KEY);
     if (savedStand && savedStand !== STAND_URL) {
@@ -36,16 +48,6 @@ function load() {
       return null;
     }
     window.sessionStorage.setItem(STAND_KEY, STAND_URL);
-    const urlToken = new URLSearchParams(window.location.search).get('token');
-    if (urlToken) return { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true };
-    const url = new URL(window.location.href);
-    if (url.searchParams.has('token')) {
-      const urlToken = url.searchParams.get('token');
-      url.searchParams.delete('token');
-      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
-      try { window.sessionStorage.removeItem(KEY); } catch (e) { /* хранилище недоступно */ }
-      return urlToken ? { access_token: urlToken, refresh_token: null, fromUrl: true } : null;
-    }
     const raw = window.sessionStorage.getItem(KEY);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {

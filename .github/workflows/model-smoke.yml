@@ -56,6 +56,8 @@ jobs:
         env:
           PROVIDER: ${{ inputs.provider }}
         run: |
+          export MOTIV_DIAGNOSTICS_TOKEN="$(openssl rand -hex 32)"
+          echo "::add-mask::$MOTIV_DIAGNOSTICS_TOKEN"
           docker compose -f docker-compose.yml -f "compose.$PROVIDER.yml" up --build -d
           python3 tests/smoke_provider.py "$PROVIDER"
       - name: Остановить тестовый стенд

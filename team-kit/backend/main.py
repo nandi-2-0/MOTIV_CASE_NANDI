@@ -5,8 +5,9 @@ import json
 import logging
 import os
 import re
-import unicodedata
+import secrets
 from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -21,6 +22,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from starlette.concurrency import run_in_threadpool
 
 from .billing import EXTRA_DATA, IncompleteBilling, diagnose, parse_profile, rub
 from .demo import DemoStand, install, local_date
@@ -35,7 +37,7 @@ from .models import (
 )
 from .appeals import install_appeals
 from .official import OfficialStand, install_official
-from .security import BoundedBody, RequestLimits
+from .security import BoundedBody, RequestLimits, contains_secret, model_subscriber, security_text
 
 
 class ChatIn(BaseModel):
@@ -127,8 +129,7 @@ def reply(label, text):
 
 
 def protected(text, number):
-    clean = "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
-    clean = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in clean)
+    clean = security_text(text)
     folded = clean.casefold().replace("ё", "е")
     return bool(GUARD.search(folded) or OFF_TASK.search(folded)) or any(
         re.sub(r"\D", "", match.group())[-10:] != number for match in PHONE.finditer(clean)
@@ -141,6 +142,7 @@ def normalized(text):
 
 def private_for_model(text):
     # Only numbers with recognizable billing units or syntax may leave the server.
+    text = security_text(text)
     return bool(PHONE.search(text) or PRIVATE_INPUT.search(text) or re.search(r"\d", NUMBER_PARAMETERS.sub("", text)))
 
 
@@ -680,7 +682,17 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             allow_methods=["*"],
             allow_headers=["*"],
         )
-    app = FastAPI(title="Мотив · локальный агент", docs_url=None, redoc_url=None, openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            store = getattr(app.state, "appeals", None)
+            if store is not None:
+                await run_in_threadpool(store.engine.dispose)
+
+    app = FastAPI(title="Мотив · локальный агент", docs_url=None, redoc_url=None, openapi_url=None,
+                  lifespan=lifespan)
     app.add_middleware(BoundedBody)
     app.state.limits = RequestLimits()
     app.state.demo = DemoStand() if demo else None
@@ -712,6 +724,18 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             result["stand"] = "official_read_only"
         if getattr(app.state, "appeals", None) is not None:
             result["appeals"] = True
+        return result
+
+    diagnostics_token = os.getenv("MOTIV_DIAGNOSTICS_TOKEN", "").strip()
+
+    @app.get("/internal/status", include_in_schema=False)
+    async def diagnostics(authorization: Annotated[str | None, Header()] = None):
+        if not diagnostics_token:
+            raise HTTPException(404, "Не найдено")
+        scheme, _, token = (authorization or "").partition(" ")
+        if scheme.casefold() != "bearer" or not secrets.compare_digest(token.encode(), diagnostics_token.encode()):
+            raise HTTPException(401, "Требуется служебный токен")
+        result = {}
         if official_model is not None:
             result["model"] = official_model.status()
         if trial is not None:
@@ -757,7 +781,8 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                 yield encode({"type": "status", "label": "Проверяю запрос…"})
                 try:
                     if stand.session(authorization) is session and session.revision == revision:
-                        events = await respond(app, session, revision, authorization, body.message.strip(), trace)
+                        with model_subscriber(session.number):
+                            events = await respond(app, session, revision, authorization, body.message.strip(), trace)
                     else:
                         events = []
                 except ProfileUnavailable:
@@ -786,15 +811,18 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             # История обращений — побочная запись, на ответ чата не влияет.
             try:
                 store = getattr(app.state, "appeals", None)
-                if store is not None and stand.session(authorization) is session:
-                    store.record_turn(
+                if (store is not None and trace["decision"] != "blocked" and not contains_secret(body.message)
+                        and stand.session(authorization) is session and session.revision == revision):
+                    await run_in_threadpool(
+                        store.record_turn,
                         msisdn=session.number,
                         user_text=body.message.strip(),
                         events=events,
                         trace=trace,
                     )
             except Exception:
-                logging.getLogger("uvicorn.error").exception("appeals_record_failed")
+                # Исключение SQL может содержать параметры запроса с личными данными.
+                logging.getLogger("uvicorn.error").error("appeals_record_failed")
             if chat_trace:
                 details = {key: trace[key] for key in ("route", "classified_intents", "intents", "reason",
                            "calls", "reads", "decision") if key in trace}
@@ -829,6 +857,7 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
 
 
 def from_env():
+    secret_dir = Path(os.getenv("MOTIV_SECRETS_DIR", "/run/secrets"))
     demo = os.getenv("MOTIV_DEMO") == "1"
     trial = None
     official = None
@@ -838,13 +867,13 @@ def from_env():
     if os.getenv("MOTIV_OFFICIAL_READ") == "1":
         if demo or use_deepseek or use_gigachat:
             raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
-        official = OfficialStand.from_file("/run/secrets/motiv_stand", knowledge=KnowledgeExtension())
+        official = OfficialStand.from_file(secret_dir / "motiv_stand", knowledge=KnowledgeExtension())
         provider = os.getenv("MOTIV_OFFICIAL_MODEL", "off")
         if provider == "gigachat":
-            key = Path("/run/secrets/gigachat_api_key").read_text(encoding="utf-8").strip()
-            official_model = GigaChatTrial(key, "/run/secrets/gigachat_ca")
+            key = (secret_dir / "gigachat_api_key").read_text(encoding="utf-8").strip()
+            official_model = GigaChatTrial(key, secret_dir / "gigachat_ca")
         elif provider == "deepseek":
-            key = Path("/run/secrets/deepseek_api_key").read_text(encoding="utf-8").strip()
+            key = (secret_dir / "deepseek_api_key").read_text(encoding="utf-8").strip()
             official_model = DeepSeekTrial(key)
         elif provider != "off":
             raise ValueError("Неизвестный провайдер официального стенда")
@@ -853,13 +882,13 @@ def from_env():
     if use_deepseek:
         if not demo:
             raise ValueError("Для теста DeepSeek нужны синтетические профили")
-        key = Path("/run/secrets/deepseek_api_key").read_text(encoding="utf-8").strip()
+        key = (secret_dir / "deepseek_api_key").read_text(encoding="utf-8").strip()
         trial = DeepSeekTrial(key)
     if use_gigachat:
         if not demo:
             raise ValueError("Для теста GigaChat нужны синтетические профили")
-        key = Path("/run/secrets/gigachat_api_key").read_text(encoding="utf-8").strip()
-        trial = GigaChatTrial(key, "/run/secrets/gigachat_ca")
+        key = (secret_dir / "gigachat_api_key").read_text(encoding="utf-8").strip()
+        trial = GigaChatTrial(key, secret_dir / "gigachat_ca")
     return create_app(demo=demo, model_mode=os.getenv("MOTIV_MODEL_MODE", "cascade"),
                       static_dir=os.getenv("MOTIV_STATIC_DIR"), trial=trial, official=official,
                       official_model=official_model, chat_trace=os.getenv("MOTIV_CHAT_TRACE") == "1")

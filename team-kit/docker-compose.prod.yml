@@ -33,6 +33,11 @@ services:
     restart: unless-stopped
 
   agent:
+    # Временный root только для переноса secrets 0600 в tmpfs; entrypoint
+    # сбрасывает UID до motiv перед миграциями и запуском uvicorn.
+    user: "0:0"
+    tmpfs:
+      - /run/motiv-secrets:mode=0700
     build:
       context: .
       dockerfile: backend/Dockerfile

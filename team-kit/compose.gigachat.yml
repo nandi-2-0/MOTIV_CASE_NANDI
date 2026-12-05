@@ -4,9 +4,13 @@ services:
       - "127.0.0.1:3002:80"
 
   agent:
+    user: "0:0"
+    tmpfs:
+      - /run/motiv-secrets:mode=0700
     ports: !reset []
     environment:
       MOTIV_GIGACHAT_TEST: "1"
+      MOTIV_DIAGNOSTICS_TOKEN: ${MOTIV_DIAGNOSTICS_TOKEN:-}
     secrets:
       - gigachat_api_key
       - gigachat_ca

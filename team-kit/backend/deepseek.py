@@ -5,12 +5,14 @@ import json
 import httpx
 
 from .models import INTENTS, OfflineStrong, ProviderReply
+from .security import SubscriberModelBudget
 
 
 MODEL = "deepseek-flash"
 OUTPUT_LIMIT = 256
 INPUT_LIMIT = 1500
 CALL_LIMIT = 20
+SUBSCRIBER_CALL_LIMIT = 5
 API_URL = "https://api.deepseek.com/chat/completions"
 
 SYSTEM = (
@@ -36,6 +38,7 @@ class DeepSeekTrial(OfflineStrong):
         self.input_tokens = 0
         self.output_tokens = 0
         self.last_error = None
+        self.subscriber_budget = SubscriberModelBudget(SUBSCRIBER_CALL_LIMIT)
 
     def status(self):
         return {
@@ -52,6 +55,8 @@ class DeepSeekTrial(OfflineStrong):
             return ProviderReply(None, MODEL, 0, 0, "input_limit", simulated=True)
         if self.attempted >= CALL_LIMIT:
             return ProviderReply(None, MODEL, 0, 0, "call_limit", simulated=True)
+        if not self.subscriber_budget.reserve():
+            return ProviderReply(None, MODEL, 0, 0, "subscriber_call_limit", simulated=True)
 
         # Резервируем вызов до первого await. Тайм-аут тоже расходует попытку.
         self.attempted += 1

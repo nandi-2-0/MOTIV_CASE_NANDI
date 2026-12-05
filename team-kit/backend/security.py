@@ -1,11 +1,62 @@
 """Ограничения локального API и безопасные ответы на отказы."""
 
+import re
+import unicodedata
 from collections import deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 from time import monotonic
 
 from fastapi import HTTPException
 from starlette.responses import JSONResponse
+
+
+_model_subscriber = ContextVar("model_subscriber", default=None)
+SESSION_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
+SECRET_INPUT = re.compile(
+    r"парол|паспорт|токен|\b(?:pin|puk|otp|bearer|password|secret|api[-_ ]?key)\b"
+    r"|\b(?:логин|учетн\w*\s+данн\w*)\b|\b(?:смс|sms|код)[^.!?]{0,20}\d"
+    r"|\b[a-z0-9_-]{20,}\b", re.I,
+)
+
+
+def security_text(text):
+    """Нормализуем только представление для проверок, не исходное сообщение."""
+    clean = "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
+    return "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in clean)
+
+
+def contains_secret(text):
+    return bool(SECRET_INPUT.search(security_text(text).replace("ё", "е").replace("Ё", "Е")))
+
+
+@contextmanager
+def model_subscriber(number):
+    token = _model_subscriber.set(number)
+    try:
+        yield
+    finally:
+        _model_subscriber.reset(token)
+
+
+class SubscriberModelBudget:
+    """Квота попыток на номер на срок жизни общего бюджета провайдера."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.attempted = {}
+
+    def reserve(self):
+        number = _model_subscriber.get()
+        # Прямые служебные вызовы сохраняют общий лимит провайдера.
+        if number is None:
+            return True
+        count = self.attempted.get(number, 0)
+        if count >= self.limit or (number not in self.attempted and len(self.attempted) >= 1024):
+            return False
+        # Вызывается без await одновременно с резервированием общего бюджета.
+        self.attempted[number] = count + 1
+        return True
 
 
 class RequestLimits:
@@ -14,14 +65,17 @@ class RequestLimits:
         self.windows = {}
         self.events = deque(maxlen=1024)
         self.active_chat = set()
+        self.active_requests = {}
+        self._cleanup_at = clock() + 60
 
     def check(self, operation, limit, period, subject=None):
         now = self.clock()
         key = operation, subject
-        if key not in self.windows and len(self.windows) >= 1024:
+        # Старые окна удаляются по времени. Чужие живые ключи не должны
+        # запрещать новый запрос; анонимные ключи создаются после общего лимита.
+        if now >= self._cleanup_at:
             self.windows = {k: v for k, v in self.windows.items() if v[1] > now}
-            if len(self.windows) >= 1024:
-                self.reject(operation)
+            self._cleanup_at = now + 60
         count, deadline = self.windows.get(key, (0, now + period))
         if deadline <= now:
             count, deadline = 0, now + period
@@ -40,6 +94,25 @@ class RequestLimits:
             yield
         finally:
             self.active_chat.discard(subject)
+
+    @contextmanager
+    def request_slot(self, operation, subject, *, per_subject=2, total=8):
+        key = operation, subject
+        total_key = operation, None
+        if (self.active_requests.get(key, 0) >= per_subject
+                or self.active_requests.get(total_key, 0) >= total):
+            self.reject(operation)
+        self.active_requests[key] = self.active_requests.get(key, 0) + 1
+        self.active_requests[total_key] = self.active_requests.get(total_key, 0) + 1
+        try:
+            yield
+        finally:
+            for item in (key, total_key):
+                remaining = self.active_requests[item] - 1
+                if remaining:
+                    self.active_requests[item] = remaining
+                else:
+                    del self.active_requests[item]
 
 
 class BoundedBody:
