@@ -81,6 +81,32 @@ class AppealsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0]["status"], "open")
         self.assertEqual(results[1]["status"], "answered")
 
+    async def test_resume_reopens_same_appeal(self):
+        headers = await login(self.client, "9000000001")
+        await self.client.post(
+            "/chat", headers=headers,
+            json={"message": "Какой у меня баланс?", "history": []},
+        )
+        listed = await self.client.get("/appeals", headers=headers)
+        appeal_id = listed.json()["results"][0]["id"]
+        await self.client.post("/appeals/close", headers=headers)
+
+        resume = await self.client.post(f"/appeals/{appeal_id}/resume", headers=headers)
+        self.assertEqual(resume.status_code, 200)
+        events = decode_events(resume)
+        self.assertTrue(any(e["type"] == "message" for e in events), events)
+
+        detail = await self.client.get(f"/appeals/{appeal_id}", headers=headers)
+        self.assertEqual(detail.json()["status"], "open")
+
+        await self.client.post(
+            "/chat", headers=headers,
+            json={"message": "А тариф какой?", "history": []},
+        )
+        again = await self.client.get("/appeals", headers=headers)
+        self.assertEqual(len(again.json()["results"]), 1)
+        self.assertEqual(again.json()["results"][0]["id"], appeal_id)
+
     async def test_appeals_isolated_per_subscriber(self):
         first = await login(self.client, "9000000001")
         second = await login(self.client, "9000000002")

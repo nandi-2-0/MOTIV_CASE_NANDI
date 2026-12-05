@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import useDictation from '../useDictation';
 import { runAgent } from '../agent';
-import { closeAppeal, getToken, handoff, withToken } from '../stand';
+import { closeAppeal, getToken, handoff, resumeAppealChat, withToken } from '../stand';
 import { IconBack, IconBot, IconSend, IconCopy, IconCheck } from '../icons';
 import FoxJumping from '../components/FoxJumping';
 import ServiceSheet from '../components/ServiceSheet';
@@ -16,6 +16,36 @@ const SUGGESTED = [
 const now = () => new Date().toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
 let seq = 0;
 const nid = () => `${Date.now()}-${seq++}`;
+
+function formatMsgTime(iso) {
+  if (!iso) return now();
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return now();
+  return d.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
+}
+
+/** Служебный мусор прогрева (промпт-факты), не показывать в ленте. */
+function isResumeNoise(text) {
+  const raw = String(text || '').toLowerCase();
+  return raw.includes('подтверди готовность')
+    || raw.includes('абонент вернулся к этому же диалогу')
+    || raw.includes('кратко по истории:');
+}
+
+/** Сообщения обращения (Postgres) → лента чата. */
+function mapAppealMessages(messages) {
+  return (messages || [])
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && String(m.text || '').trim())
+    .filter((m) => m.kind !== 'resume' && !isResumeNoise(m.text))
+    .map((m) => ({
+      id: nid(),
+      time: formatMsgTime(m.created_at),
+      role: m.role === 'user' ? 'user' : 'assistant',
+      text: m.text,
+      system: m.kind === 'system',
+      error: m.kind === 'error',
+    }));
+}
 
 // **жирный** и [текст](https://…) без HTML-инъекций
 function renderInline(text, keyBase) {
@@ -48,7 +78,7 @@ function resizeDraft(el) {
   el.style.height = `${Math.min(el.scrollHeight + borderHeight, 120)}px`;
 }
 
-export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChanged }) {
+export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsumeResume, onBack, onProfileChanged }) {
   const [messages, setMessages] = useState([]);
   const [draftMessage, setDraftMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -160,11 +190,67 @@ export default function ChatScreen({ seed, onConsumeSeed, onBack, onProfileChang
 
   // seed с Поддержки / главной — только prefill, без автоотправки
   useEffect(() => {
-    if (!seed || seeded.current) return;
+    if (!seed || seeded.current || resumeAppeal) return;
     seeded.current = true;
     prefillMessage(seed);
     onConsumeSeed?.();
-  }, [seed, prefillMessage, onConsumeSeed]);
+  }, [seed, resumeAppeal, prefillMessage, onConsumeSeed]);
+
+  // Продолжение из «Мои обращения»: история + маркер UI + лиса, пока агент изучает контекст.
+  useEffect(() => {
+    if (!resumeAppeal?.id) return undefined;
+    const appeal = resumeAppeal;
+    const history = mapAppealMessages(appeal.messages);
+    setMessages([
+      ...history,
+      {
+        id: nid(),
+        time: now(),
+        role: 'assistant',
+        system: true,
+        text: 'Продолжить чат',
+        resumeMarker: true,
+      },
+    ]);
+    setPersona('assistant');
+
+    let cancelled = false;
+    (async () => {
+      setBusy(true);
+      setWaiting(true);
+      const token = getToken();
+      try {
+        for await (const ev of resumeAppealChat(appeal.id, token)) {
+          if (cancelled || token !== getToken()) break;
+          if (!ev || !ev.type || ev.type === 'status') continue;
+          setWaiting(false);
+          if (ev.type === 'message') {
+            setMessages((prev) => [...prev, { id: nid(), time: now(), role: 'assistant', text: ev.text, buttons: ev.buttons }]);
+          } else if (ev.type === 'error') {
+            setMessages((prev) => [...prev, { id: nid(), time: now(), role: 'assistant', error: true, text: ev.text }]);
+          }
+        }
+      } catch (e) {
+        if (!cancelled) {
+          setMessages((prev) => [...prev, {
+            id: nid(),
+            time: now(),
+            role: 'assistant',
+            error: true,
+            text: `Не удалось продолжить обращение: ${e.message}`,
+          }]);
+        }
+      } finally {
+        if (!cancelled) {
+          setWaiting(false);
+          setBusy(false);
+          onConsumeResume?.();
+        }
+      }
+    })();
+
+    return () => { cancelled = true; };
+  }, [resumeAppeal, onConsumeResume]);
 
   const onButton = (b) => {
     if (b.kind === 'reply') sendMessage(b.text || b.label);

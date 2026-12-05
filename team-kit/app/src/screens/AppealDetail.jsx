@@ -20,7 +20,7 @@ function formatWhen(iso) {
   });
 }
 
-export default function AppealDetail({ appealId, onBack }) {
+export default function AppealDetail({ appealId, onBack, onContinueChat }) {
   const [appeal, setAppeal] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -44,6 +44,8 @@ export default function AppealDetail({ appealId, onBack }) {
       });
     return () => { cancelled = true; };
   }, [appealId]);
+
+  const canContinue = appeal && appeal.status !== 'handed_off';
 
   return (
     <div className="screen-body appeal-detail">
@@ -69,6 +71,11 @@ export default function AppealDetail({ appealId, onBack }) {
             {appeal.ticket_id && (
               <div className="appeal-ticket">Номер обращения: {appeal.ticket_id}</div>
             )}
+            {appeal.status === 'handed_off' && (
+              <div className="appeal-handoff-note">
+                Диалог передан оператору — продолжить в чате с ассистентом нельзя.
+              </div>
+            )}
           </div>
 
           <div className="appeal-thread">
@@ -87,6 +94,18 @@ export default function AppealDetail({ appealId, onBack }) {
               </div>
             ))}
           </div>
+
+          {canContinue && (
+            <div className="appeal-continue-bar">
+              <button
+                type="button"
+                className="appeal-continue-btn"
+                onClick={() => onContinueChat?.(appeal)}
+              >
+                Продолжить чат
+              </button>
+            </div>
+          )}
         </>
       )}
     </div>
