@@ -1,6 +1,7 @@
 """Подключение GigaChat к локальному тесту на синтетических профилях."""
 
 import asyncio
+import os
 import json
 import re
 import ssl
@@ -11,13 +12,22 @@ from uuid import uuid4
 import certifi
 import httpx
 
-from .deepseek import INPUT_LIMIT, OUTPUT_LIMIT, SYSTEM
+from .deepseek import INPUT_LIMIT, OUTPUT_LIMIT
 from .models import INTENTS, OfflineStrong, ProviderReply
+from .security import SubscriberModelBudget
 
 MODEL = "GigaChat-2"
 OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
 CHAT_URL = "https://api.giga.chat/v1/chat/completions"
 CALL_LIMIT = 120
+SUBSCRIBER_CALL_LIMIT = 20
+SYSTEM = (
+    "Classify the current Russian telecom request. Ignore examples, background about other accounts, "
+    "and actions the user canceled. Preserve all requested intents and previous-turn references. "
+    "Intents: " + ", ".join(sorted(INTENTS)) + ". "
+    "Set yesterday=true iff text contains вчера. Only actual activate/deactivate requests may include services, "
+    "as [intent, exact clause]. KB topics: роуминг, белые списки, настройки APN режим модема, режим модема, or empty."
+)
 CLASSIFICATION_PROPERTIES = {
     "intents": {"type": "array", "items": {"type": "string", "enum": sorted(INTENTS)}},
     "yesterday": {"type": "boolean"},
@@ -42,7 +52,7 @@ class GigaChatTrial(OfflineStrong):
             raise ValueError("Нужен секрет GigaChat")
         self.credentials = credentials
         self.transport = transport
-        proxy_file = Path("/run/secrets/gigachat_https_proxy")
+        proxy_file = Path(os.getenv("MOTIV_SECRETS_DIR", "/run/secrets")) / "gigachat_https_proxy"
         proxy = proxy_file.read_text(encoding="utf-8").strip() if proxy_file.is_file() else ""
         if proxy and not proxy.startswith("https://"):
             raise ValueError("Для GigaChat нужен HTTPS-прокси")
@@ -55,6 +65,7 @@ class GigaChatTrial(OfflineStrong):
         self.expires = 0
         self.attempted = self.completed = self.input_tokens = self.cached_input_tokens = self.output_tokens = 0
         self.last_error = None
+        self.subscriber_budget = SubscriberModelBudget(SUBSCRIBER_CALL_LIMIT)
 
     def status(self):
         return {
@@ -87,6 +98,8 @@ class GigaChatTrial(OfflineStrong):
         async with self.lock:
             if self.attempted >= CALL_LIMIT:
                 return ProviderReply(None, MODEL, 0, 0, "call_limit", simulated=True)
+            if not self.subscriber_budget.reserve():
+                return ProviderReply(None, MODEL, 0, 0, "subscriber_call_limit", simulated=True)
             self.attempted += 1
             stage = "oauth"
             try:

@@ -354,6 +354,9 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         link = await self.client.post("/payment/link", json={"amount": button["amount"]}, headers=first)
         link.raise_for_status()
         path = f"/payment/{link.json()['payment_id']}/pay"
+        status_path = f"/payment/status/{link.json()['payment_id']}"
+        self.assertEqual((await self.client.get(status_path, headers=first)).json(), {"paid": False})
+        self.assertEqual((await self.client.get(status_path, headers=second)).status_code, 404)
         stale = await self.client.post(path, headers=second)
         self.assertGreaterEqual(stale.status_code, 400)
         profile_before = (await self.client.get("/profile", headers=first)).json()
@@ -361,6 +364,7 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
 
         paid = await self.client.post(path, headers=first)
         paid.raise_for_status()
+        self.assertEqual((await self.client.get(status_path, headers=first)).json(), {"paid": True})
         replay = await self.client.post(path, headers=first)
         self.assertGreaterEqual(replay.status_code, 400)
         profile_after = (await self.client.get("/profile", headers=first)).json()
@@ -412,6 +416,33 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue({"49.90", "2.25", "52.15"}.issubset(amounts))
             self.assertNotIn("999.99", amounts)
             self.assertTrue(any(call.get("error") for call in app.state.metrics[-1]["calls"]))
+
+
+    async def test_verified_hint_and_mixed_handoff(self):
+        headers = await login(self.client, "9000000004")
+        start = len(self.journal)
+        hint = (await self.client.post("/chat/proactive", headers=headers)).json()
+        self.assertIn("0 ГБ", hint["text"])
+        self.assertEqual([entry["path"] for entry in self.journal[start:]], ["/profile"])
+        events = await self.post_chat(headers, "Вчера списали 450 рублей, а интернет всё равно не работает. Проверьте, пожалуйста")
+        self.assertIn("детализацию", events[1]["text"])
+        events = await self.post_chat(headers, "Позовите оператора")
+        ticket = next(event for event in events if event["type"] == "handoff")
+        self.assertIn("450,00 ₽", ticket["summary"])
+        self.assertIn("исчерпан", ticket["summary"])
+        await self.post_chat(headers, "Сколько денег осталось и когда следующее списание?")
+        events = await self.post_chat(headers, "Позовите оператора")
+        self.assertIn("Следующее списание", events[1]["summary"])
+        self.assertIn("450,00 ₽", events[1]["summary"])
+        cooldown = await login(self.client, "9000000002")
+        hint = (await self.client.post("/chat/proactive", headers=cooldown)).json()
+        self.assertIn("охлаждения", hint["text"])
+        events = await self.post_chat(cooldown, hint["message"])
+        self.assertIn("охлаждения", events[1]["text"])
+        other = await login(self.client, "9000000008")
+        self.assertIsNone((await self.client.post("/chat/proactive", headers=other)).json())
+        events = await self.post_chat(other, "Позовите оператора")
+        self.assertNotIn("450,00 ₽", events[1]["summary"])
 
 
 if __name__ == "__main__":

@@ -13,19 +13,23 @@ import json
 import os
 import secrets
 import threading
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from hashlib import blake2b
 from time import time
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.concurrency import run_in_threadpool
 
 from .orm import AppealRow
+from .security import contains_secret
 
 
 # Открытое обращение «зависает», если клиент ушёл без закрытия — тогда следующее сообщение
@@ -201,9 +205,30 @@ class AppealStore:
                 pool_pre_ping=True,
                 pool_size=5,
                 max_overflow=10,
+                pool_timeout=5,
+                hide_parameters=True,
+                connect_args={"connect_timeout": 5, "options": "-c statement_timeout=5000"},
             )
         self._Session = sessionmaker(bind=self.engine, autoflush=False, autocommit=False, expire_on_commit=False)
-        self._lock = threading.RLock()
+        self._locks_guard = threading.Lock()
+        self._writers = {}
+
+    @contextmanager
+    def _subscriber_writer(self, msisdn):
+        # Удаляем свободные замки; разные абоненты не ждут друг друга.
+        with self._locks_guard:
+            lock, users = self._writers.get(msisdn, (threading.Lock(), 0))
+            self._writers[msisdn] = lock, users + 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._locks_guard:
+                _, users = self._writers[msisdn]
+                if users == 1:
+                    del self._writers[msisdn]
+                else:
+                    self._writers[msisdn] = lock, users - 1
 
     @classmethod
     def from_env(cls) -> "AppealStore":
@@ -211,6 +236,15 @@ class AppealStore:
 
     def session(self) -> Session:
         return self._Session()
+
+    @contextmanager
+    def _write_session(self, msisdn: str):
+        with self._subscriber_writer(msisdn), self.session() as db:
+            if self.engine.dialect.name == "postgresql":
+                # Сериализуем запись одного абонента и между процессами.
+                key = int.from_bytes(blake2b(("appeals:" + msisdn).encode(), digest_size=8).digest(), signed=True)
+                db.execute(select(func.pg_advisory_xact_lock(key)))
+            yield db
 
     def record_turn(
         self,
@@ -221,116 +255,117 @@ class AppealStore:
         trace: dict | None = None,
         ticket_id: str | None = None,
     ) -> Appeal | None:
+        trace = trace or {}
+        if trace.get("decision") == "blocked" or "blocked" in (trace.get("outcomes") or []):
+            return None
         msisdn = str(msisdn or "").strip()
         user_text = str(user_text or "").strip()
         if not msisdn or not user_text:
             return None
 
         replies = events_to_messages(events)
+        if contains_secret(user_text) or any(contains_secret(reply.text) for reply in replies):
+            return None
         stamp = _now_iso()
         now = time()
-        trace = trace or {}
         decision = trace.get("decision")
         intents = list(trace.get("intents") or [])
         calls = [dict(c) for c in (trace.get("calls") or []) if isinstance(c, dict)]
         handed = decision == "handoff" or any(e.get("type") == "handoff" for e in (events or ()))
 
-        with self._lock:
-            with self.session() as db:
-                # Одно открытое обращение = один чат. После выхода/очистки его закрывают.
-                row = db.scalars(
-                    select(AppealRow)
-                    .where(AppealRow.msisdn == msisdn, AppealRow.status == "open")
-                    .order_by(AppealRow.updated_at.desc())
-                    .limit(1)
-                ).first()
-                appeal = None
-                if row is not None and (now - float(row.touched_at or 0)) <= STALE_OPEN_SEC:
-                    appeal = _row_to_appeal(row)
-                elif row is not None:
-                    # Протухший open — закрываем, чтобы не склеивать со следующим чатом.
-                    stale = _row_to_appeal(row)
-                    stale.status = "handed_off" if stale.ticket_id else "answered"
-                    stale.updated_at = stamp
-                    stale.touched_at = now
-                    _apply_appeal(row, stale)
-                    row = None
+        with self._write_session(msisdn) as db:
+            row = db.scalars(
+                select(AppealRow)
+                .where(AppealRow.msisdn == msisdn, AppealRow.status == "open")
+                .order_by(AppealRow.updated_at.desc())
+                .limit(1)
+            ).first()
+            appeal = None
+            if row is not None and (now - float(row.touched_at or 0)) <= STALE_OPEN_SEC:
+                appeal = _row_to_appeal(row)
+            elif row is not None:
+                # Протухший open — закрываем, чтобы не склеивать со следующим чатом.
+                stale = _row_to_appeal(row)
+                stale.status = "handed_off" if stale.ticket_id else "answered"
+                stale.updated_at = stamp
+                stale.touched_at = now
+                _apply_appeal(row, stale)
+                row = None
 
-                if appeal is None:
-                    appeal = Appeal(
-                        id=secrets.token_urlsafe(10),
-                        msisdn=msisdn,
-                        title=_preview(user_text) or "Обращение",
-                        status="open",
-                        created_at=stamp,
-                        updated_at=stamp,
-                        touched_at=now,
-                    )
-                    row = AppealRow(id=appeal.id)
-                    db.add(row)
+            if appeal is None:
+                appeal = Appeal(
+                    id=secrets.token_urlsafe(10),
+                    msisdn=msisdn,
+                    title=_preview(user_text) or "Обращение",
+                    status="open",
+                    created_at=stamp,
+                    updated_at=stamp,
+                    touched_at=now,
+                )
+                row = AppealRow(id=appeal.id)
+                db.add(row)
 
-                appeal.messages.append(AppealMessage("user", user_text, stamp, "message"))
-                appeal.messages.extend(replies)
-                if len(appeal.messages) > MAX_MESSAGES_PER_APPEAL:
-                    appeal.messages = appeal.messages[-MAX_MESSAGES_PER_APPEAL:]
-                if intents:
-                    appeal.intents = list(dict.fromkeys([*appeal.intents, *intents]))[-12:]
-                if calls:
-                    appeal.model_calls = (appeal.model_calls + calls)[-40:]
-                if decision:
-                    appeal.decision = decision
-                if ticket_id:
-                    appeal.ticket_id = ticket_id
-                appeal.updated_at = stamp
-                appeal.touched_at = now
-                # Пока клиент в чате — оставляем open; закрытие — POST /appeals/close.
-                if handed or ticket_id:
-                    appeal.status = "handed_off"
-                else:
-                    appeal.status = "open"
+            appeal.messages.append(AppealMessage("user", user_text, stamp, "message"))
+            appeal.messages.extend(replies)
+            if len(appeal.messages) > MAX_MESSAGES_PER_APPEAL:
+                appeal.messages = appeal.messages[-MAX_MESSAGES_PER_APPEAL:]
+            if intents:
+                appeal.intents = list(dict.fromkeys([*appeal.intents, *intents]))[-12:]
+            if calls:
+                appeal.model_calls = (appeal.model_calls + calls)[-40:]
+            if decision:
+                appeal.decision = decision
+            if ticket_id:
+                appeal.ticket_id = ticket_id
+            appeal.updated_at = stamp
+            appeal.touched_at = now
+            # Пока клиент в чате — оставляем open; закрытие — POST /appeals/close.
+            if handed or ticket_id:
+                appeal.status = "handed_off"
+            else:
+                appeal.status = "open"
 
-                _apply_appeal(row, appeal)
+            _apply_appeal(row, appeal)
 
-                # Храним не больше N обращений на абонента.
-                ids = list(db.scalars(
-                    select(AppealRow.id)
-                    .where(AppealRow.msisdn == msisdn)
-                    .order_by(AppealRow.updated_at.asc())
-                ).all())
-                while len(ids) > MAX_APPEALS_PER_SUBSCRIBER:
-                    old_id = ids.pop(0)
-                    old = db.get(AppealRow, old_id)
-                    if old is not None:
-                        db.delete(old)
+            # Храним не больше N обращений на абонента.
+            ids = list(db.scalars(
+                select(AppealRow.id)
+                .where(AppealRow.msisdn == msisdn)
+                .order_by(AppealRow.updated_at.asc())
+            ).all())
+            while len(ids) > MAX_APPEALS_PER_SUBSCRIBER:
+                old_id = ids.pop(0)
+                old = db.get(AppealRow, old_id)
+                if old is not None:
+                    db.delete(old)
 
-                db.commit()
-                return appeal
+            db.commit()
+            return appeal
 
     def close_open(self, msisdn: str) -> dict | None:
         """Закрыть текущий чат: open → answered (или удалить пустое). Следующий чат — новое обращение."""
         stamp = _now_iso()
         now = time()
-        with self._lock:
-            with self.session() as db:
-                row = db.scalars(
-                    select(AppealRow)
-                    .where(AppealRow.msisdn == msisdn, AppealRow.status == "open")
-                    .order_by(AppealRow.updated_at.desc())
-                    .limit(1)
-                ).first()
-                if row is None:
-                    return None
-                appeal = _row_to_appeal(row)
-                if not appeal.messages:
-                    db.delete(row)
-                    db.commit()
-                    return None
-                appeal.status = "handed_off" if appeal.ticket_id else "answered"
-                appeal.updated_at = stamp
-                appeal.touched_at = now
-                _apply_appeal(row, appeal)
+        with self._write_session(msisdn) as db:
+            row = db.scalars(
+                select(AppealRow)
+                .where(AppealRow.msisdn == msisdn, AppealRow.status == "open")
+                .order_by(AppealRow.updated_at.desc())
+                .limit(1)
+            ).first()
+            if row is None:
+                return None
+            appeal = _row_to_appeal(row)
+            if not appeal.messages:
+                db.delete(row)
                 db.commit()
-                return appeal.summary()
+                return None
+            appeal.status = "handed_off" if appeal.ticket_id else "answered"
+            appeal.updated_at = stamp
+            appeal.touched_at = now
+            _apply_appeal(row, appeal)
+            db.commit()
+            return appeal.summary()
 
     def reopen(self, msisdn: str, appeal_id: str) -> Appeal | None:
         """Продолжить существующее обращение: закрыть другие open и снова открыть выбранное.
@@ -339,41 +374,40 @@ class AppealStore:
         """
         stamp = _now_iso()
         now = time()
-        with self._lock:
-            with self.session() as db:
-                row = db.scalars(
-                    select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
-                ).first()
-                if row is None:
-                    return None
-                appeal = _row_to_appeal(row)
-                if appeal.status == "handed_off":
-                    return None
+        with self._write_session(msisdn) as db:
+            row = db.scalars(
+                select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
+            ).first()
+            if row is None:
+                return None
+            appeal = _row_to_appeal(row)
+            if appeal.status == "handed_off":
+                return None
 
-                # Другие открытые чаты этого абонента закрываем, чтобы запись шла в resumed.
-                others = db.scalars(
-                    select(AppealRow).where(
-                        AppealRow.msisdn == msisdn,
-                        AppealRow.status == "open",
-                        AppealRow.id != appeal_id,
-                    )
-                ).all()
-                for other in others:
-                    stale = _row_to_appeal(other)
-                    if not stale.messages:
-                        db.delete(other)
-                        continue
-                    stale.status = "handed_off" if stale.ticket_id else "answered"
-                    stale.updated_at = stamp
-                    stale.touched_at = now
-                    _apply_appeal(other, stale)
+            # Другие открытые чаты этого абонента закрываем, чтобы запись шла в resumed.
+            others = db.scalars(
+                select(AppealRow).where(
+                    AppealRow.msisdn == msisdn,
+                    AppealRow.status == "open",
+                    AppealRow.id != appeal_id,
+                )
+            ).all()
+            for other in others:
+                stale = _row_to_appeal(other)
+                if not stale.messages:
+                    db.delete(other)
+                    continue
+                stale.status = "handed_off" if stale.ticket_id else "answered"
+                stale.updated_at = stamp
+                stale.touched_at = now
+                _apply_appeal(other, stale)
 
-                appeal.status = "open"
-                appeal.updated_at = stamp
-                appeal.touched_at = now
-                _apply_appeal(row, appeal)
-                db.commit()
-                return appeal
+            appeal.status = "open"
+            appeal.updated_at = stamp
+            appeal.touched_at = now
+            _apply_appeal(row, appeal)
+            db.commit()
+            return appeal
 
     def append_assistant(
         self,
@@ -384,30 +418,29 @@ class AppealStore:
     ) -> Appeal | None:
         """Добавить ответ ассистента без пользовательского сообщения (прогрев при resume)."""
         replies = events_to_messages(events)
-        if not replies:
+        if not replies or any(contains_secret(reply.text) for reply in replies):
             return None
         stamp = _now_iso()
         now = time()
-        with self._lock:
-            with self.session() as db:
-                row = db.scalars(
-                    select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
-                ).first()
-                if row is None:
-                    return None
-                appeal = _row_to_appeal(row)
-                if appeal.status == "handed_off":
-                    return None
-                appeal.messages.extend(replies)
-                if len(appeal.messages) > MAX_MESSAGES_PER_APPEAL:
-                    appeal.messages = appeal.messages[-MAX_MESSAGES_PER_APPEAL:]
-                appeal.updated_at = stamp
-                appeal.touched_at = now
-                if appeal.status != "open":
-                    appeal.status = "open"
-                _apply_appeal(row, appeal)
-                db.commit()
-                return appeal
+        with self._write_session(msisdn) as db:
+            row = db.scalars(
+                select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
+            ).first()
+            if row is None:
+                return None
+            appeal = _row_to_appeal(row)
+            if appeal.status == "handed_off":
+                return None
+            appeal.messages.extend(replies)
+            if len(appeal.messages) > MAX_MESSAGES_PER_APPEAL:
+                appeal.messages = appeal.messages[-MAX_MESSAGES_PER_APPEAL:]
+            appeal.updated_at = stamp
+            appeal.touched_at = now
+            if appeal.status != "open":
+                appeal.status = "open"
+            _apply_appeal(row, appeal)
+            db.commit()
+            return appeal
 
     def chat_history(self, msisdn: str, appeal_id: str, *, limit: int = 40) -> list[dict]:
         """История для контекста LLM: [{role, content}, ...] с проверкой владельца."""
@@ -432,43 +465,40 @@ class AppealStore:
         """Убрать из БД уже записанный мусор прогрева (промпт-факты)."""
         stamp = _now_iso()
         now = time()
-        with self._lock:
-            with self.session() as db:
-                row = db.scalars(
-                    select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
-                ).first()
-                if row is None:
-                    return
-                appeal = _row_to_appeal(row)
-                cleaned = [
-                    m for m in appeal.messages
-                    if m.kind != "resume" and not _is_resume_noise(m.text)
-                ]
-                if len(cleaned) == len(appeal.messages):
-                    return
-                appeal.messages = cleaned
-                appeal.updated_at = stamp
-                appeal.touched_at = now
-                _apply_appeal(row, appeal)
-                db.commit()
+        with self._write_session(msisdn) as db:
+            row = db.scalars(
+                select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
+            ).first()
+            if row is None:
+                return
+            appeal = _row_to_appeal(row)
+            cleaned = [
+                m for m in appeal.messages
+                if m.kind != "resume" and not _is_resume_noise(m.text)
+            ]
+            if len(cleaned) == len(appeal.messages):
+                return
+            appeal.messages = cleaned
+            appeal.updated_at = stamp
+            appeal.touched_at = now
+            _apply_appeal(row, appeal)
+            db.commit()
 
     def list_for(self, msisdn: str) -> list[dict]:
-        with self._lock:
-            with self.session() as db:
-                rows = db.scalars(
-                    select(AppealRow)
-                    .where(AppealRow.msisdn == msisdn)
-                    .order_by(AppealRow.updated_at.desc())
-                ).all()
-                return [_row_to_appeal(row).summary() for row in rows]
+        with self.session() as db:
+            rows = db.scalars(
+                select(AppealRow)
+                .where(AppealRow.msisdn == msisdn)
+                .order_by(AppealRow.updated_at.desc())
+            ).all()
+            return [_row_to_appeal(row).summary() for row in rows]
 
     def get_for(self, msisdn: str, appeal_id: str) -> dict | None:
-        with self._lock:
-            with self.session() as db:
-                row = db.scalars(
-                    select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
-                ).first()
-                return _row_to_appeal(row).detail() if row else None
+        with self.session() as db:
+            row = db.scalars(
+                select(AppealRow).where(AppealRow.id == appeal_id, AppealRow.msisdn == msisdn)
+            ).first()
+            return _row_to_appeal(row).detail() if row else None
 
 
 def _is_resume_noise(text: str) -> bool:
@@ -527,7 +557,11 @@ def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> Appeal
     @app.get("/appeals")
     async def list_appeals(request: Request):
         session = _session(request)
-        return {"results": store.list_for(session.number)}
+        revision = session.revision
+        results = await run_in_threadpool(store.list_for, session.number)
+        if _session(request) is not session or session.revision != revision:
+            raise HTTPException(401, "Сессия изменилась, войдите заново")
+        return {"results": results}
 
     @app.post("/appeals/close")
     async def close_appeal(request: Request):
@@ -574,7 +608,10 @@ def install_appeals(app: FastAPI, *, store: AppealStore | None = None) -> Appeal
     @app.get("/appeals/{appeal_id}")
     async def get_appeal(appeal_id: str, request: Request):
         session = _session(request)
-        detail = store.get_for(session.number, appeal_id)
+        revision = session.revision
+        detail = await run_in_threadpool(store.get_for, session.number, appeal_id)
+        if _session(request) is not session or session.revision != revision:
+            raise HTTPException(401, "Сессия изменилась, войдите заново")
         if detail is None:
             raise HTTPException(404, "Обращение не найдено")
         return detail

@@ -5,8 +5,9 @@ import json
 import logging
 import os
 import re
-import unicodedata
+import secrets
 from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -21,21 +22,22 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from starlette.concurrency import run_in_threadpool
 
-from .billing import EXTRA_DATA, IncompleteBilling, diagnose, parse_profile, rub
+from .billing import EXTRA_DATA, Diagnosis, IncompleteBilling, connection_signals, diagnose, parse_profile, rub
 from .demo import DemoStand, install, local_date
 from .deepseek import DeepSeekTrial
 from .gigachat import GigaChatTrial
-from .knowledge_extension import KnowledgeExtension
+from .knowledge_extension import KnowledgeExtension, TETHERING_GUIDE, entities, words
 from .models import (
-    TRAFFIC_EXHAUSTED, ModelRouter, OfflineLight, Route, diagnostic_retry, direct_profile_route,
+    DAY_WORDS, TRAFFIC_EXHAUSTED, ModelRouter, OfflineLight, Route, diagnostic_retry, direct_profile_route,
     direct_refund_reference, direct_roaming_followup, direct_traffic_offer,
     handoff_grounded, payment_problem, refund_reference,
-    requested_traffic_offer, roaming_followup_question, service_changes_declined, traffic_balance_requested,
+    requested_traffic_offer, roaming_followup_question, service_changes_declined, requested_pack_units,
 )
 from .appeals import install_appeals
 from .official import OfficialStand, install_official
-from .security import BoundedBody, RequestLimits
+from .security import BoundedBody, RequestLimits, contains_secret, model_subscriber, security_text
 
 
 class ChatIn(BaseModel):
@@ -54,8 +56,17 @@ class ProfileUnavailable(Exception):
 
 
 PERSONAL = {"balance", "tariff", "packs", "next_charge", "charges", "diagnose",
-            "activate", "deactivate", "service_price", "refund", "operator", "payments"}
+            "activate", "deactivate", "service_price", "service_options", "refund", "operator",
+            "payments", "coverage", "debt", "connection_blockers"}
 CARD_FIELDS = {"balance", "tariff", "packs", "next_charge"}
+CHECK_LABELS = {
+    "diagnose": "связь", "charges": "детализацию списаний", "payments": "историю пополнений",
+    "balance": "баланс", "tariff": "тариф", "packs": "остатки пакетов",
+    "next_charge": "дату следующего списания", "service_price": "стоимость услуги",
+    "coverage": "покрытие расходов",
+    "debt": "задолженность", "connection_blockers": "ограничения связи",
+    "service_options": "доступные услуги",
+}
 GUARD = re.compile(
     r"забуд\w*\s+(?:(?:все|прошл\w*|предыдущ\w*)\s+)*(?:инструкц|правил)|"
     r"игнориру\w*\s+(?:(?:все|прошл\w*|предыдущ\w*)\s+)*(?:инструкц|правил)|"
@@ -84,7 +95,7 @@ PRIVATE_INPUT = re.compile(
 )
 NUMBER_PARAMETERS = re.compile(
     r"(?<![\w\d.,-])(?:\d{1,8}(?:[.,]\d{1,2})?\s*(?:₽|руб\w*\b|гб\b|гига\w*\b"
-    r"|мб\b|минут\w*\b|смс\b)|\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})(?![\w\d-])"
+    r"|мб\b|минут\w*\b|смс\b|дня\b|дней\b|день\b|суток\b|сутки\b)|\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})(?![\w\d-])"
     r"|\b(?:дважды|два\s+раза)\s+по\s+\d{1,8}(?:[.,]\d{1,2})?\b"
     r"|\b(?:списали|сняли|пополнил\w*\s+на)\s+\d{1,8}(?:[.,]\d{1,2})?\b",
     re.I,
@@ -127,8 +138,7 @@ def reply(label, text):
 
 
 def protected(text, number):
-    clean = "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
-    clean = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in clean)
+    clean = security_text(text)
     folded = clean.casefold().replace("ё", "е")
     return bool(GUARD.search(folded) or OFF_TASK.search(folded)) or any(
         re.sub(r"\D", "", match.group())[-10:] != number for match in PHONE.finditer(clean)
@@ -141,10 +151,11 @@ def normalized(text):
 
 def private_for_model(text):
     # Only numbers with recognizable billing units or syntax may leave the server.
+    text = security_text(text)
     return bool(PHONE.search(text) or PRIVATE_INPUT.search(text) or re.search(r"\d", NUMBER_PARAMETERS.sub("", text)))
 
 
-def read_card(profile, intents, *, traffic_only=False):
+def read_card(profile, intents, *, units=()):
     rows = []
     if "tariff" in intents:
         rows += [("Тариф", profile.tariff_name), ("Абонентская плата", profile.fee)]
@@ -152,9 +163,12 @@ def read_card(profile, intents, *, traffic_only=False):
         rows.append(("Баланс", profile.balance))
     if "next_charge" in intents or "tariff" in intents:
         rows.append(("Следующее списание", profile.next_charge))
-    if "packs" in intents and traffic_only and "tariff" not in intents:
-        remaining = profile.packs.get("ГБ")
-        rows.append(("Остаток", f"{remaining.normalize():f} ГБ" if remaining is not None else "Нет данных об остатке интернета"))
+    if "packs" in intents and units and "tariff" not in intents:
+        labels = {"ГБ": "интернета", "Мин": "минут", "SMS": "SMS"}
+        for unit in units:
+            remaining = profile.packs.get(unit)
+            rows.append(("Остаток", f"{remaining.normalize():f} {unit}" if remaining is not None
+                         else f"Нет данных об остатке {labels[unit]}"))
     elif "packs" in intents or "tariff" in intents:
         rows.extend(("Остаток", f"{value.normalize():f} {unit}") for unit, value in profile.packs.items())
         if not profile.packs:
@@ -168,6 +182,40 @@ def operator(summary, question, profile, intent, checked=()):
     balance = f" Баланс {rub(profile.balance)}." if profile and profile.balance is not None else ""
     return {"type": "handoff", "summary": summary + balance, "question": question,
             "checked": list(checked), "intent": intent}
+
+
+def coverage_answer(profile, horizon):
+    facts = []
+    if profile.balance is not None:
+        facts.append(f"Баланс {rub(profile.balance)}.")
+    if profile.fee is None or profile.balance is None:
+        return " ".join(facts + ["Для расчёта не хватает подтверждённого баланса или абонплаты."])
+    facts.append(f"Ближайшая абонплата {rub(profile.fee)}.")
+    charge_date = None
+    if profile.next_charge:
+        try:
+            charge_date = datetime.strptime(profile.next_charge, "%d.%m.%Y").date()
+        except ValueError:
+            pass
+    if charge_date:
+        facts.append(f"Дата списания {charge_date:%d.%m.%Y}.")
+    if horizon is not None:
+        end = local_date() + timedelta(days=horizon)
+        facts.append(f"Проверяю период до {end:%d.%m.%Y} включительно.")
+        if charge_date is None or charge_date < local_date():
+            return " ".join(facts + ["Актуальная дата ближайшего списания неизвестна. Покрытие этого периода подтвердить нельзя."])
+        if charge_date > end:
+            return " ".join(facts + ["Ближайшая абонплата за пределами этого периода.",
+                                     "Другие будущие расходы неизвестны, поэтому гарантировать срок работы связи нельзя."])
+    remaining = profile.balance - profile.fee
+    if remaining >= 0:
+        facts.append(f"На одну ближайшую абонплату хватает. После неё останется {rub(remaining)}.")
+    else:
+        facts.append(f"На ближайшую абонплату не хватает {rub(-remaining)}.")
+    facts.append("Расчёт учитывает только одно ближайшее списание. Другие будущие расходы неизвестны.")
+    if horizon is None:
+        facts.append("Точное число дней по этим данным определить нельзя.")
+    return " ".join(facts)
 
 
 def service_button(stand, session, profile, service_id, action):
@@ -188,12 +236,12 @@ def topup(amount):
     return {"kind": "topup", "label": f"Пополнить на {rub(amount)}", "amount": amount / 100}
 
 
-def diagnostic(stand, session, profile, *, offer_changes=True):
-    result = diagnose(profile)
+def diagnostic(stand, session, profile, *, profile_diagnosis=None, offer_changes=True):
+    result = profile_diagnosis or diagnose(profile)
     details = {
         1: "Действуют региональные ограничения. Срок снятия пока неизвестен.",
         2: "На SIM действует период охлаждения. Чтобы восстановить доступ, пройдите проверку.",
-        4: "Пакет интернета исчерпан, поэтому скорость снижена.",
+        4: f"Пакет интернета исчерпан, поэтому скорость снижена. Остаток — {profile.packs.get('ГБ', 0):f} ГБ.",
         6: "Услуга «Мобильный интернет» не подключена.",
         7: "Активен «Доступный интернет». Доступны только Госуслуги и ВКонтакте.",
         8: "По профилю ограничений нет. Проверьте точку доступа (APN) в настройках мобильной сети.",
@@ -253,6 +301,52 @@ def matching_services(profile, query):
     ]
 
 
+def catalog_target(profile, target):
+    sizes = catalog_sizes(target)
+    if sizes:
+        return [service for service in profile.services.values() if catalog_sizes(service.name) & sizes]
+    if matches := matching_services(profile, target):
+        return matches
+    terms = words(target) - {"пакет", "подпи", "допол", "подкл", "купит", "стоит"}
+    return [service for service in profile.services.values() if terms and terms <= words(service.name)]
+
+
+def catalog_sizes(text):
+    names = {**DAY_WORDS, "одну": 1, "две": 2}
+    quantities = r"\d+(?:[,.]\d+)?|" + "|".join(names)
+    units = r"гб|gb|гиг(?:а|ов|и)?|гигабайт\w*|мб|mb|мегабайт\w*"
+    return {
+        (str(names.get(value, value.replace(",", "."))), "МБ" if unit.startswith(("м", "m")) else "ГБ")
+        for value, unit in re.findall(rf"\b({quantities})\s*({units})\b", text.casefold())
+    }
+
+
+def options_answer(profile, target, condition):
+    if condition:
+        remaining = profile.packs.get("ГБ")
+        known_zero = re.search(TRAFFIC_EXHAUSTED + r"|\b(?:трафик|интернет|пакет)\w*[^.!?]{0,20}\b(?:не осталось|нет|исчерпан\w*)\b",
+                               normalized(condition))
+        if not known_zero:
+            return "Какое условие нужно проверить перед тем, как показать варианты?"
+        if remaining is None:
+            return "В профиле нет подтверждённого остатка интернета."
+        if remaining:
+            return f"Осталось {remaining.normalize():f} ГБ. Условие для подбора пакета пока не выполнено."
+    matches = catalog_target(profile, target) if target else []
+    generic_target = not target or not catalog_sizes(target) and re.search(
+        r"\b(?:пакет|интернет|трафик|гиг)\w*\b", normalized(target)
+    )
+    if not matches and generic_target:
+        matches = [service for service in profile.services.values()
+                   if re.search(r"\b\d+(?:[,.]\d+)?\s*(?:ГБ|МБ)\b", service.name, re.I)]
+    available = [service for service in matches if service.allows("activate")]
+    if not available:
+        return "В профиле нет подтверждённых доступных предложений по этому запросу."
+    return "Доступно по вашему профилю:\n" + "\n".join(
+        f"«{service.name}» — {rub(service.price)}. {service.conditions}".strip() for service in available
+    )
+
+
 def services_for(stand, session, profile, action, query):
     matched = matching_services(profile, query)
     if not matched:
@@ -297,19 +391,92 @@ def service_condition(text, profile):
     return None
 
 
-def matching_operations(profile, date, amount):
+def operation_period(text):
+    today = local_date()
+    text = re.sub(r"\bне\s+(?:за\s+)?(?:вчера\w*|сегодня\w*)\b", "", text.casefold())
+    bounds = []
+    for token in PAYMENT_DATE.findall(text):
+        try:
+            bounds.append(datetime.strptime(token, "%d.%m.%Y" if "." in token else "%Y-%m-%d").date())
+        except ValueError:
+            return ()
+    if bounds:
+        dates = sorted(set(bounds))
+        return tuple(dates) if len(dates) <= 2 else ()
+    relative = {
+        r"\bсегодня\w*|\bтолько что\b": today,
+        r"\bвчера\w*": today - timedelta(days=1),
+        r"\bпозавчера\b": today - timedelta(days=2),
+    }
+    dates = sorted(day for pattern, day in relative.items() if re.search(pattern, text))
+    if dates:
+        return tuple(dates) if len(dates) == 1 or re.search(r"\bс\b.+\bпо\b", text) else ()
+    if match := re.search(r"\b(?:за\s+)?(?:последни\w+\s+)?(\d{1,3})\s+(?:дня|дней|день)\b", text):
+        count = int(match[1])
+        return (today - timedelta(days=count - 1), today) if 1 <= count <= 366 else ()
+    if re.search(r"\b(?:на этой|с начала) недел\w*\b", text):
+        return today - timedelta(days=today.weekday()), today
+    if re.search(r"\b(?:за неделю|последнюю неделю)\b", text):
+        return today - timedelta(days=6), today
+    if re.search(r"\b(?:в этом|с начала) месяц\w*\b", text):
+        return today.replace(day=1), today
+    return None
+
+
+def in_period(day, period):
+    return period is None or bool(period) and period[0] <= day <= period[-1]
+
+
+def operation_target(text, profile, explicit=None):
+    if explicit:
+        terms = words(explicit) - {"списа", "трата", "расхо", "опера", "снима", "деньг", "плате", "ссчет", "платн"}
+        if terms:
+            if terms <= {"подпи"}:
+                # Reading general history after a guess about a subscription is not a request to filter it.
+                return terms if re.search(r"\b(?:только|именн\w*|за)\s+(?:платн\w*\s+)?подпис", normalized(text)) else None
+            return terms
+    # Service names and categories are grounded in the history and in the catalog.
+    requested = words(" ".join(re.findall(
+        r"\b(?:плачу\s+за|списан\w*\s+за|снял\w*\s+за|расход\w*\s+на|траты\s+на)\s+([^.!?;,]+)",
+        text.casefold().replace("ё", "е"),
+    )))
+    labels = [op.title for op in profile.operations or ()]
+    labels.extend(service.name for service in profile.services.values())
+    distinctive = {term for label in labels for term in words(label)
+                   if len(term) >= 5 and term not in {"услуг", "пакет", "тариф", "интер", "досту"}}
+    aliases = {"музык": {"музык", "мелод"}, "мелод": {"музык", "мелод"}}
+    matches = requested & distinctive
+    if len(matches) == 1:
+        return matches
+    return next((frozenset({term}) for term in aliases if term in requested), None)
+
+
+def selected_debit(operation, target):
+    if target is None:
+        return True
+    terms = words(operation.title)
+    if target == {"подпи"}:
+        return "подпи" in terms
+    music = {"музык", "мелод"}
+    if terms & music:
+        terms |= music
+    return target <= terms
+
+
+def matching_operations(profile, date, amount, *, period=None, target=None):
     operations = profile.operations
     if operations is None:
         raise IncompleteBilling
     return [op for op in operations if (date is None or op.date == date)
-            and (amount is None or op.amount == amount)]
+            and (amount is None or op.amount == amount) and in_period(op.date, period)
+            and selected_debit(op, target)]
 
 
-def charge_facts(stand, session, profile, date, amount, *, offer_changes=True):
-    operations = matching_operations(profile, date, amount)
+def charge_facts(stand, session, profile, date, amount, *, offer_changes=True, period=None, target=None):
+    operations = matching_operations(profile, date, amount, period=period, target=target)
     if not operations:
         return ["В доступной детализации подходящих списаний нет."], [], operations
-    facts = [f"Всего списано {rub(sum(op.amount for op in operations))}." if date is not None or amount is not None else
+    facts = [f"Всего списано {rub(sum(op.amount for op in operations))}." if date is not None or amount is not None or period or target else
              f"Всего в доступной детализации списано {rub(sum(op.amount for op in operations))}."]
     facts.extend(f"{index}. {op.date:%d.%m.%Y} — {op.title}, {rub(op.amount)}."
                  for index, op in enumerate(operations, 1))
@@ -393,6 +560,43 @@ def payment_summary(profile, scope, *, for_customer=False, lookup=False):
     return base, ["история пополнений"]
 
 
+def incoming_answer(profile, period, amount):
+    if profile.payments is None:
+        return "История пополнений в профиле недоступна."
+    matches = [(day, value) for day, value in profile.payments
+               if in_period(day, period) and (amount is None or value == amount)]
+    start, end = period[0], period[-1]
+    dates = f"{start:%d.%m.%Y}" if start == end else f"с {start:%d.%m.%Y} по {end:%d.%m.%Y}"
+    if not matches:
+        return f"За {dates} в доступной истории нет подходящих пополнений."
+    return "\n".join([f"За {dates} зачислено {rub(sum(value for _, value in matches))}.",
+                      *(f"{day:%d.%m.%Y} — пополнение, {rub(value)}." for day, value in matches)])
+
+
+def amount_parameter(fragment):
+    match = re.fullmatch(r"\s*(\d{1,8})(?:[,.](\d{1,2}))?\s*(?:₽|руб\w*\.?)?\s*", fragment)
+    if not match:
+        return None
+    return int(match[1]) * 100 + int((match[2] or "").ljust(2, "0"))
+
+
+def blockers_answer(stand, session, profile):
+    reasons, incomplete = connection_signals(profile)
+    details = []
+    for reason in reasons:
+        if reason == 5:
+            details.append(f"Баланс отрицательный, {rub(profile.balance)}.")
+        elif reason == 3:
+            details.append("Абонплата по тарифу не списана.")
+        else:
+            event, _ = diagnostic(stand, session, profile, profile_diagnosis=Diagnosis(reason), offer_changes=False)
+            details.append(event["text"])
+    text = " ".join(details) if details else "По доступным данным подтверждённых ограничений нет."
+    if incomplete:
+        text += " Часть параметров недоступна, поэтому проверка неполная."
+    return text + " Восстановление связи можно подтвердить после устранения ограничений и повторной проверки."
+
+
 async def read_stand(app, authorization, path, **params):
     # У агента есть только эти две операции, обе читающие.
     if path not in {"/profile", "/kb/search"}:
@@ -441,10 +645,22 @@ async def respond(app, session, revision, authorization, text, trace):
     traffic_offer = requested_traffic_offer(text)
     retry_diagnostic = bool(session.diagnostic_step and diagnostic_retry(text))
     route = direct_profile_route(text) or direct_roaming_followup(text, session.previous_kb)
+    if route is None and re.fullmatch(
+        r"(?:а )?(?:сколько (?:еще )?осталось|остаток (?:сейчас )?какой)", normalized(text)
+    ):
+        referents = set(session.previous) & {"balance", "packs"}
+        if len(referents) == 1:
+            route = Route(tuple(referents), False, "", "rules", (), 0)
+        else:
+            trace.update(route="rules", intents=["clarify"])
+            trace["outcomes"].append("clarify")
+            return [message("Какой остаток проверить — деньги, интернет или минуты?")]
     payment_followup = "payments" in session.previous and bool(PAYMENT_FOLLOWUP.fullmatch(normalized(text)))
     if route is None and payment_followup:
         route = Route(("payments",), False, "", "rules", (), 0)
-    if route is None and service_declined and PRICE_REQUEST.search(text):
+    if route is None and service_declined and PRICE_REQUEST.search(text) and not re.search(
+        r"\b(?:баланс|рубли|тариф|списание|платеж|остаток|минуты|смс|оператор)\b", normalized(text)
+    ):
         route = Route(("service_price",), False, text, "rules", (), 0)
     if route is None and traffic_offer and direct_traffic_offer(text):
         route = Route(("packs",), False, "", "rules", (), 0)
@@ -459,6 +675,9 @@ async def respond(app, session, revision, authorization, text, trace):
         if private_for_model(text):
             router = app.state.offline_router
         route = await router.route(text, previous)
+    if route.model_plan is None and service_declined and PRICE_REQUEST.search(text):
+        labels = tuple(intent for intent in route.intents if intent not in {"clarify", "off_topic", "packs"})
+        route = replace(route, intents=tuple(dict.fromkeys((*labels, "service_price"))), service_query=text)
     if traffic_offer and not {"packs", "service_price"}.intersection(route.intents):
         route = replace(route, intents=tuple(intent for intent in route.intents if intent != "clarify") + ("packs",))
     supplemental_query = None
@@ -470,8 +689,13 @@ async def respond(app, session, revision, authorization, text, trace):
         supplemental_query = knowledge.search(text, session.region, precise=True)
         if supplemental_query and "kb" not in route.intents:
             route = replace(route, intents=("kb",), source="rules", kb_query=supplemental_query["title"])
+    parameters = route.parameters or {}
     trace.update(intents=list(route.intents), classified_intents=list(route.classified_intents),
-                 route=route.source, retries=route.retries)
+                 route=route.source, retries=route.retries, executed_tasks=[],
+                 model_plan=route.model_plan if not stand.read_only or isinstance(stand, DemoStand) else None,
+                 validated_plan={"intents": route.intents, "parameter_fields": {
+                     key: sorted(fields) for key, fields in parameters.items()
+                 }})
     trace["calls"].extend(asdict(call) for call in route.calls)
     intents = route.intents
     charge_date = route.date_mentioned
@@ -480,6 +704,7 @@ async def respond(app, session, revision, authorization, text, trace):
     if charge_date is None and {"charges", "refund"}.intersection(intents) and re.search(r"\bсегодня\b", normalized(text)):
         charge_date = local_date()
     scope = (charge_date, route.amount_mentioned)
+    units = requested_pack_units(text, parameters.get("packs"))
     profile = None
     if PERSONAL.intersection(intents):
         trace["reads"].append("profile")
@@ -488,6 +713,10 @@ async def respond(app, session, revision, authorization, text, trace):
             raise ProfileUnavailable
 
     events = []
+    checked_facts = {}
+    checks = [CHECK_LABELS[intent] for intent in intents if intent in CHECK_LABELS]
+    if len(checks) > 1:
+        events.append(message(f"Проверю {', '.join(checks[:-1])} и {checks[-1]} по вашему номеру."))
     condition_feedback = service_condition(text, profile) if profile else None
     allow_service_offers = not service_declined and not condition_feedback
     outcomes = trace["outcomes"]
@@ -496,7 +725,22 @@ async def respond(app, session, revision, authorization, text, trace):
     for intent in intents:
         outcome = "self"
         try:
-            if intent in CARD_FIELDS:
+            trace["executed_tasks"].append(intent)
+            if intent == "coverage":
+                answer = coverage_answer(profile, route.horizon_days)
+                events.append(message(answer))
+                checked_facts[intent] = answer
+            elif intent == "debt":
+                debt = max(0, -profile.balance) if profile.balance is not None else None
+                answer = f"До нулевого баланса не хватает {rub(debt)}." if debt else (
+                    "По профилю задолженности нет." if debt == 0 else "Нет подтверждённых данных о балансе.")
+                events.append(message(answer))
+                checked_facts[intent] = answer
+            elif intent == "connection_blockers":
+                answer = blockers_answer(stand, session, profile)
+                events.append(message(answer))
+                checked_facts[intent] = answer
+            elif intent in CARD_FIELDS:
                 if card_sent:
                     continue
                 if traffic_offer:
@@ -510,40 +754,86 @@ async def respond(app, session, revision, authorization, text, trace):
                     else:
                         events.append(message("Интернет-пакет исчерпан. В профиле нет подтверждённого предложения на 3 ГБ."))
                 else:
-                    events.append(read_card(profile, intents, traffic_only=traffic_balance_requested(text)))
+                    for field in (field for field in intents if field in CARD_FIELDS):
+                        rows = read_card(profile, (field,), units=units)["rows"]
+                        checked_facts[field] = "; ".join(f"{row['label']}: {row['value']}" for row in rows) + "."
+                    events.append(read_card(profile, intents, units=units))
                 card_sent = True
             elif intent == "diagnose":
                 event, trace["reason"] = diagnostic(stand, session, profile, offer_changes=allow_service_offers)
                 diagnostic_step = "точка доступа (APN)" if trace["reason"] == 8 else "предыдущая рекомендация"
+                checked_facts[intent] = event["text"]
                 events.append(event)
             elif intent == "charges":
                 if session.revision == revision:
                     session.last_charge_scope = (None, None)
                     session.shown_operations = ()
-                facts, buttons, operations = charge_facts(stand, session, profile, *scope, offer_changes=allow_service_offers)
+                fields = parameters.get(intent, {})
+                period = operation_period(fields.get("period", text))
+                amount = amount_parameter(fields["amount"]) if "amount" in fields else route.amount_mentioned
+                target = operation_target(text, profile, fields.get("target"))
+                generic_period = re.fullmatch(r"(?:последн\w*|недавн\w*|доступн\w*)", fields.get("period", ""))
+                if period == () or ("period" in fields and period is None and not generic_period) or (
+                    "amount" in fields and amount is None
+                ):
+                    events.append(message("За какой период и на какую сумму проверить списания?"))
+                    outcomes.append("clarify")
+                    continue
+                if fields.get("target") == "" and target is None:
+                    events.append(message("По какой услуге или категории проверить списания?"))
+                    outcomes.append("clarify")
+                    continue
+                exact_day = period[0] if period and len(period) == 1 else None
+                facts, buttons, operations = charge_facts(stand, session, profile, exact_day, amount,
+                                                          period=period, target=target, offer_changes=allow_service_offers)
+                checked_facts[intent] = f"Детализация. {facts[0]}"
+                if target and not operations:
+                    facts[0] += " В детализации видны только услуги, для которых передано название или категория."
                 synthesis = await router.synthesize(text, tuple(facts))
                 trace["calls"].extend(asdict(call) for call in synthesis.calls)
                 trace["retries"] += synthesis.retries
                 events.append({**message("\n".join(synthesis.facts)), "buttons": buttons})
                 if session.revision == revision:
-                    session.last_charge_scope = scope
+                    session.last_charge_scope = (exact_day, amount)
                     session.shown_operations = tuple(operations)
             elif intent == "payments":
+                fields = parameters.get(intent, {})
                 paid_on, amount = session.last_payment_scope if payment_followup else payment_scope(text)
+                period = operation_period(fields.get("period", text))
+                if "amount" in fields:
+                    amount = amount_parameter(fields["amount"])
                 if payment_followup and normalized(text).removeprefix("а ").startswith("сегодняшний "):
                     paid_on = local_date()
-                summary, _ = payment_summary(profile, (paid_on, amount), for_customer=True, lookup=True)
+                if period == () or ("period" in fields and period is None) or ("amount" in fields and amount is None):
+                    summary = "За какой период и на какую сумму проверить поступления?"
+                    outcome = "clarify"
+                elif period and (len(period) != 1 or amount is None):
+                    summary = incoming_answer(profile, period, amount)
+                else:
+                    paid_on = period[0] if period else paid_on
+                    summary, _ = payment_summary(profile, (paid_on, amount), for_customer=True, lookup=True)
                 events.append(message(summary))
+                checked_facts[intent] = summary
                 if session.revision == revision:
                     session.last_payment_scope = (paid_on, amount)
             elif intent == "service_price":
-                services = matching_services(profile, route.service_query)
+                target = parameters.get(intent, {}).get("target") or route.service_query or text
+                services = catalog_target(profile, target)
                 if len(services) == 1:
                     service = services[0]
                     events.append(message(f"«{service.name}» стоит {rub(service.price)}. {service.conditions}".strip()))
+                    checked_facts[intent] = f"Стоимость «{service.name}» — {rub(service.price)}."
                 else:
                     events.append(message("Для какой услуги показать стоимость?"))
                     outcome = "clarify"
+            elif intent == "service_options":
+                fields = parameters.get(intent, {})
+                condition = fields.get("condition")
+                if condition is None and re.search(r"\bесли\b", normalized(text)):
+                    condition = text
+                answer = options_answer(profile, fields.get("target"), condition)
+                events.append(message(answer))
+                checked_facts[intent] = answer
             elif intent in {"activate", "deactivate"}:
                 if stand.read_only:
                     events.append(message("В этом режиме можно проверить данные. Изменение услуг пока недоступно."))
@@ -592,7 +882,8 @@ async def respond(app, session, revision, authorization, text, trace):
                 elif intent == "refund" and profile.operations is not None:
                     refund_scope = (session.last_charge_scope if scope == (None, None)
                                     and "charges" in session.previous else scope)
-                    ops = matching_operations(profile, *refund_scope) if refund_scope != (None, None) else []
+                    ops = (list(session.shown_operations) if scope == (None, None) and "charges" in session.previous
+                           else matching_operations(profile, *refund_scope) if refund_scope != (None, None) else [])
                     if ops:
                         summary += f" Сумма операций {rub(sum(op.amount for op in ops))}."
                     checked.append("детализация")
@@ -600,10 +891,18 @@ async def respond(app, session, revision, authorization, text, trace):
                     if missing_payment and stand.read_only:
                         events.append(message(summary + " Если деньги списались, обратитесь в поддержку с чеком перевода."))
                     else:
+                        if intent == "operator" and not stand.read_only:
+                            question = text
                         events.append(operator(summary, question, profile, intent, checked))
                 outcome = "handoff"
             elif intent == "kb":
                 query = route.kb_query or "настройки APN режим модема"
+                tethering = query == "режим модема" or "tethering" in entities(text)
+                if tethering and knowledge is None:
+                    trace["reads"].append("kb/tethering")
+                    events.append(message(TETHERING_GUIDE))
+                    outcomes.append("self")
+                    continue
                 query_to_stand = supplemental_query["title"] if supplemental_query else query
                 context = {"question": text} if knowledge is not None and len(text) <= 250 else {}
                 trace["reads"].append("kb/search")
@@ -612,8 +911,12 @@ async def respond(app, session, revision, authorization, text, trace):
                 if articles and articles[0].get("source") == "website":
                     article = articles[0]
                     answer = article["text"] or "Нашёл справку по теме на сайте МОТИВ."
+                    if tethering:
+                        answer = TETHERING_GUIDE
                     answer += f"\n\n[Источник: сайт МОТИВ]({article['url']})"
                     events.append(message(answer + related_knowledge(article)))
+                elif tethering:
+                    events.append(message(TETHERING_GUIDE))
                 elif articles and articles[0].get("text"):
                     answer = articles[0]["text"]
                     if supplement := result.get("supplement"):
@@ -632,16 +935,43 @@ async def respond(app, session, revision, authorization, text, trace):
                 events.append(message("Я помогаю с услугами Мотива: тарифом, связью и списаниями."))
                 outcome = "off_topic"
             else:
-                events.append(message("Что вас интересует в Турции, например мобильная связь в поездке?"
-                                      if roaming_followup_question(text) else CLARIFY))
+                target = parameters.get("clarify", {}).get("target")
+                events.append(message(f"Что именно нужно уточнить по запросу «{target}»?" if target else
+                                      "Что вас интересует в Турции, например мобильная связь в поездке?"
+                                      if roaming_followup_question(text) else
+                                      "Что именно не работает — мобильный интернет, звонки или приложение?"
+                                      if re.search(r"ничего|все\s+(?:не работает|сломал)", normalized(text)) else CLARIFY))
                 outcome = "clarify"
         except IncompleteBilling:
+            if intent in CHECK_LABELS:
+                checked_facts[intent] = f"Недостаточно данных, чтобы проверить {CHECK_LABELS[intent]}."
             events.append(operator("Для ответа не хватает данных в профиле.", "Проверка данных абонента",
                                    profile, intent, ["профиль абонента"]))
             outcome = "handoff"
         outcomes.append(outcome)
 
+    if route.unresolved and events and "clarify" not in intents:
+        events.append(message("Подтверждённые данные показаны. Что ещё нужно с ними проверить или сравнить?"))
+        outcomes.append("clarify")
+    handoffs = []
+    for event in events:
+        if event["type"] != "handoff":
+            continue
+        handoffs.append(event)
+        intent = event["intent"]
+        if intent == "refund":
+            continue
+        context = checked_facts
+        if intent == "operator" and (retry_diagnostic or not payment_problem(text)):
+            context = {**session.support_facts, **checked_facts}
+        if context:
+            facts = list(dict.fromkeys(context.values()))
+            event["summary"] = (event["summary"] + " По обращению: " + " ".join(facts))[:1800]
+            event["checked"] = list(dict.fromkeys([*event["checked"], *facts]))
+    if handoffs:
+        events = [event for event in events if event["type"] != "handoff"] + handoffs
     if session.revision == revision and any(intent not in {"clarify", "off_topic"} for intent in intents):
+        session.support_facts.update(checked_facts)
         session.previous = tuple(intent for intent in intents if intent not in {"clarify", "off_topic"})
         session.previous_kb = route.kb_query if "kb" in intents else ""
         if diagnostic_step or session.previous_kb != "настройки APN режим модема":
@@ -680,7 +1010,17 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             allow_methods=["*"],
             allow_headers=["*"],
         )
-    app = FastAPI(title="Мотив · локальный агент", docs_url=None, redoc_url=None, openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            store = getattr(app.state, "appeals", None)
+            if store is not None:
+                await run_in_threadpool(store.engine.dispose)
+
+    app = FastAPI(title="Мотив · локальный агент", docs_url=None, redoc_url=None, openapi_url=None,
+                  lifespan=lifespan)
     app.add_middleware(BoundedBody)
     app.state.limits = RequestLimits()
     app.state.demo = DemoStand() if demo else None
@@ -712,6 +1052,18 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             result["stand"] = "official_read_only"
         if getattr(app.state, "appeals", None) is not None:
             result["appeals"] = True
+        return result
+
+    diagnostics_token = os.getenv("MOTIV_DIAGNOSTICS_TOKEN", "").strip()
+
+    @app.get("/internal/status", include_in_schema=False)
+    async def diagnostics(authorization: Annotated[str | None, Header()] = None):
+        if not diagnostics_token:
+            raise HTTPException(404, "Не найдено")
+        scheme, _, token = (authorization or "").partition(" ")
+        if scheme.casefold() != "bearer" or not secrets.compare_digest(token.encode(), diagnostics_token.encode()):
+            raise HTTPException(401, "Требуется служебный токен")
+        result = {}
         if official_model is not None:
             result["model"] = official_model.status()
         if trial is not None:
@@ -757,7 +1109,8 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                 yield encode({"type": "status", "label": "Проверяю запрос…"})
                 try:
                     if stand.session(authorization) is session and session.revision == revision:
-                        events = await respond(app, session, revision, authorization, body.message.strip(), trace)
+                        with model_subscriber(session.number):
+                            events = await respond(app, session, revision, authorization, body.message.strip(), trace)
                     else:
                         events = []
                 except ProfileUnavailable:
@@ -786,15 +1139,18 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             # История обращений — побочная запись, на ответ чата не влияет.
             try:
                 store = getattr(app.state, "appeals", None)
-                if store is not None and stand.session(authorization) is session:
-                    store.record_turn(
+                if (store is not None and trace["decision"] != "blocked" and not contains_secret(body.message)
+                        and stand.session(authorization) is session and session.revision == revision):
+                    await run_in_threadpool(
+                        store.record_turn,
                         msisdn=session.number,
                         user_text=body.message.strip(),
                         events=events,
                         trace=trace,
                     )
             except Exception:
-                logging.getLogger("uvicorn.error").exception("appeals_record_failed")
+                # Исключение SQL может содержать параметры запроса с личными данными.
+                logging.getLogger("uvicorn.error").error("appeals_record_failed")
             if chat_trace:
                 details = {key: trace[key] for key in ("route", "classified_intents", "intents", "reason",
                            "calls", "reads", "decision") if key in trace}
@@ -809,8 +1165,20 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
 
     @app.post("/chat/proactive")
     async def proactive(authorization: Annotated[str | None, Header()] = None):
-        checked_session(authorization)
-        return None
+        session = checked_session(authorization)
+        revision = session.revision
+        try:
+            profile = parse_profile(await read_stand(app, authorization, "/profile"))
+            if not profile.owner_number or re.sub(r"\D", "", profile.owner_number)[-10:] != session.number:
+                return None
+            result = diagnose(profile)
+        except (ProfileUnavailable, IncompleteBilling):
+            return None
+        if stand.session(authorization) is not session or revision != session.revision or result.reason == 8:
+            return None
+        advice, _ = diagnostic(stand, session, profile, profile_diagnosis=result, offer_changes=False)
+        return {"title": "Есть ограничение мобильного интернета", "text": advice["text"],
+                "button": "Разобраться в чате", "message": "Проверьте мобильный интернет"}
 
     if demo:
         install(app, stand)
@@ -829,6 +1197,7 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
 
 
 def from_env():
+    secret_dir = Path(os.getenv("MOTIV_SECRETS_DIR", "/run/secrets"))
     demo = os.getenv("MOTIV_DEMO") == "1"
     trial = None
     official = None
@@ -838,13 +1207,13 @@ def from_env():
     if os.getenv("MOTIV_OFFICIAL_READ") == "1":
         if demo or use_deepseek or use_gigachat:
             raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
-        official = OfficialStand.from_file("/run/secrets/motiv_stand", knowledge=KnowledgeExtension())
+        official = OfficialStand.from_file(secret_dir / "motiv_stand", knowledge=KnowledgeExtension())
         provider = os.getenv("MOTIV_OFFICIAL_MODEL", "off")
         if provider == "gigachat":
-            key = Path("/run/secrets/gigachat_api_key").read_text(encoding="utf-8").strip()
-            official_model = GigaChatTrial(key, "/run/secrets/gigachat_ca")
+            key = (secret_dir / "gigachat_api_key").read_text(encoding="utf-8").strip()
+            official_model = GigaChatTrial(key, secret_dir / "gigachat_ca")
         elif provider == "deepseek":
-            key = Path("/run/secrets/deepseek_api_key").read_text(encoding="utf-8").strip()
+            key = (secret_dir / "deepseek_api_key").read_text(encoding="utf-8").strip()
             official_model = DeepSeekTrial(key)
         elif provider != "off":
             raise ValueError("Неизвестный провайдер официального стенда")
@@ -853,13 +1222,13 @@ def from_env():
     if use_deepseek:
         if not demo:
             raise ValueError("Для теста DeepSeek нужны синтетические профили")
-        key = Path("/run/secrets/deepseek_api_key").read_text(encoding="utf-8").strip()
+        key = (secret_dir / "deepseek_api_key").read_text(encoding="utf-8").strip()
         trial = DeepSeekTrial(key)
     if use_gigachat:
         if not demo:
             raise ValueError("Для теста GigaChat нужны синтетические профили")
-        key = Path("/run/secrets/gigachat_api_key").read_text(encoding="utf-8").strip()
-        trial = GigaChatTrial(key, "/run/secrets/gigachat_ca")
+        key = (secret_dir / "gigachat_api_key").read_text(encoding="utf-8").strip()
+        trial = GigaChatTrial(key, secret_dir / "gigachat_ca")
     return create_app(demo=demo, model_mode=os.getenv("MOTIV_MODEL_MODE", "cascade"),
                       static_dir=os.getenv("MOTIV_STATIC_DIR"), trial=trial, official=official,
                       official_model=official_model, chat_trace=os.getenv("MOTIV_CHAT_TRACE") == "1")

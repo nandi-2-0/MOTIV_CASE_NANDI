@@ -25,9 +25,30 @@ export class StandError extends Error {
 }
 
 let session = load();
+let sessionIdentity = session ? {} : null;
+let pendingRefresh = null;
+const sessionListeners = new Set();
+
+export const getSessionIdentity = () => sessionIdentity;
+export function subscribeSession(listener) {
+  sessionListeners.add(listener);
+  return () => sessionListeners.delete(listener);
+}
 
 function load() {
   try {
+    // Очищаем адрес до обращения к хранилищу и любого раннего возврата.
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('token')) {
+      const urlToken = url.searchParams.get('token');
+      url.searchParams.delete('token');
+      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+      try {
+        window.sessionStorage.removeItem(KEY);
+        window.sessionStorage.setItem(STAND_KEY, STAND_URL);
+      } catch (e) { /* хранилище недоступно — токен остаётся в памяти */ }
+      return urlToken ? { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true } : null;
+    }
     // Сменили стенд (хакатон ↔ локальный агент) — старая сессия недействительна.
     const savedStand = window.sessionStorage.getItem(STAND_KEY);
     if (savedStand && savedStand !== STAND_URL) {
@@ -36,16 +57,6 @@ function load() {
       return null;
     }
     window.sessionStorage.setItem(STAND_KEY, STAND_URL);
-    const urlToken = new URLSearchParams(window.location.search).get('token');
-    if (urlToken) return { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true };
-    const url = new URL(window.location.href);
-    if (url.searchParams.has('token')) {
-      const urlToken = url.searchParams.get('token');
-      url.searchParams.delete('token');
-      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
-      try { window.sessionStorage.removeItem(KEY); } catch (e) { /* хранилище недоступно */ }
-      return urlToken ? { access_token: urlToken, refresh_token: null, fromUrl: true } : null;
-    }
     const raw = window.sessionStorage.getItem(KEY);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {
@@ -53,13 +64,17 @@ function load() {
   }
 }
 
-function save(s) {
+function save(s, { refreshed = false } = {}) {
   session = s;
   try {
     window.sessionStorage.setItem(STAND_KEY, STAND_URL);
     if (s && !s.fromUrl) window.sessionStorage.setItem(KEY, JSON.stringify(s));
     else if (!s) window.sessionStorage.removeItem(KEY);
   } catch (e) { /* хранилище недоступно — живём в памяти */ }
+  if (!refreshed) {
+    sessionIdentity = s ? {} : null;
+    sessionListeners.forEach((listener) => listener());
+  }
 }
 
 function msisdnFromJwt(t) {
@@ -104,26 +119,46 @@ export function logout() {
   if (new URLSearchParams(window.location.search).get('token')) window.location.search = '';
 }
 
-async function refresh() {
-  if (!session || !session.refresh_token) {
+function sessionChanged() {
+  return new StandError(401, { message: 'Сессия изменилась' });
+}
+
+async function refresh(identity) {
+  if (identity !== sessionIdentity) throw sessionChanged();
+  if (pendingRefresh?.identity === identity) return pendingRefresh.promise;
+
+  const previous = session;
+  if (!previous?.refresh_token) {
     save(null);
     throw new StandError(401, { message: 'Сессия истекла, войдите заново' });
   }
-  const previous = session;
-  try {
-    const t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: previous.refresh_token });
-    if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
-    save({ ...previous, access_token: t.access_token, refresh_token: t.refresh_token });
-  } catch (e) {
-    // Чужой/протухший refresh (например, после смены STAND_URL) — только повторный вход.
-    save(null);
-    throw new StandError(401, { message: (e && e.message) || 'Сессия истекла, войдите заново' });
-  }
+  const task = { identity, promise: null };
+  task.promise = (async () => {
+    try {
+      const t = await tokenRequest({ grant_type: 'refresh_token', refresh_token: previous.refresh_token });
+      if (identity !== sessionIdentity) throw sessionChanged();
+      if (!t.access_token) throw new StandError(502, { message: 'Стенд не вернул токен сессии' });
+      save({ ...previous, access_token: t.access_token, refresh_token: t.refresh_token ?? previous.refresh_token },
+        { refreshed: true });
+    } catch (error) {
+      if (identity !== sessionIdentity) throw sessionChanged();
+      const rejected = (error.status === 400 && error.code === 10110)
+        || ([400, 401].includes(error.status) && error.body?.error === 'invalid_grant')
+        || (error.status === 401 && error.code === 10121);
+      if (rejected) save(null);
+      throw error;
+    } finally {
+      if (pendingRefresh === task) pendingRefresh = null;
+    }
+  })();
+  pendingRefresh = task;
+  return task.promise;
 }
 
 async function call(path, { method = 'GET', body, query, signal } = {}, retried = false) {
   if (!session) throw new StandError(401, { message: 'Нужно войти' });
   const previous = session;
+  const identity = sessionIdentity;
   const qs = query ? '?' + new URLSearchParams(query).toString() : '';
   const r = await fetch(`${STAND_URL}${path}${qs}`, {
     method,
@@ -132,9 +167,10 @@ async function call(path, { method = 'GET', body, query, signal } = {}, retried 
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({}));
-  if (session !== previous) throw new StandError(401, { message: 'Сессия изменилась' });
+  if (sessionIdentity !== identity) throw sessionChanged();
   if (r.status === 401 && data.code === 10121 && method === 'GET' && !retried) {
-    await refresh();
+    if (session === previous) await refresh(identity);
+    if (sessionIdentity !== identity) throw sessionChanged();
     return call(path, { method, body, query, signal }, true);
   }
   if (!r.ok) throw new StandError(r.status, data);
@@ -155,6 +191,7 @@ export const handoff = (payload) => call('/handoff', { method: 'POST', body: pay
 export const resetSubscriber = () => call('/reset', { method: 'POST' });
 // Ссылка на пополнение на нужную сумму. Платит человек на странице оплаты, не агент.
 export const createPaymentLink = (amount) => call('/payment/link', { method: 'POST', body: { amount } });
+export const getPaymentStatus = (id) => call('/payment/status/' + encodeURIComponent(id));
 
 /** Запросы к API агента (история обращений), не к STAND_URL. */
 async function agentCall(path, { method = 'GET' } = {}) {

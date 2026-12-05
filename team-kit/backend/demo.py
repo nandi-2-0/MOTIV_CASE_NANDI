@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .billing import Operation, Service, kopecks, parse_profile, rub
 from .fixtures import DEMO_PASSWORD, fixture_profiles
+from .security import SESSION_TOKEN, security_text
 
 
 def local_date():
@@ -23,9 +24,6 @@ def local_date():
 
 def error(status, code, message, **details):
     return JSONResponse({"code": code, "message": message, **details}, status)
-
-
-SESSION_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
 
 
 @dataclass
@@ -38,6 +36,7 @@ class Session:
     last_payment_scope: tuple[date | None, int | None] = (None, None)
     shown_operations: tuple[Operation, ...] = ()
     diagnostic_step: str = ""
+    support_facts: dict[str, str] = field(default_factory=dict)
     revision: int = 0
     proposals: dict[str, "Proposal"] = field(default_factory=dict)
     queries: dict = field(default_factory=dict)
@@ -120,6 +119,7 @@ class DemoStand(Sessions):
             del self.journal[:1024]
 
     def contains_credential(self, text, session):
+        text = security_text(text)
         now = monotonic()
         return bool(SESSION_TOKEN.search(text)) or any(
             query.expires > now and query.code in text for query in session.queries.values()
@@ -151,6 +151,7 @@ class DemoStand(Sessions):
                 session.last_payment_scope = (None, None)
                 session.shown_operations = ()
                 session.diagnostic_step = ""
+                session.support_facts.clear()
                 session.revision += 1
 
 
@@ -415,6 +416,15 @@ def install_payment(app, stand, auth, expired):
         stand.payments[key] = Payment(session, amount, monotonic() + 1800)
         return {"payment_id": key, "url": f"./pay/{key}", "amount_rub": amount / 100,
                 "expires_in_sec": 1800, **limit}
+
+    @app.get("/payment/status/{key}")
+    async def payment_status(key: str, req: Request):
+        if not (session := auth(req)):
+            return expired()
+        payment = stand.payments.get(key)
+        if not payment or payment.session is not session:
+            return error(404, 10310, "Ссылка не найдена")
+        return {"paid": payment.paid}
 
     @app.get("/pay/{key}", response_class=HTMLResponse)
     async def pay_page(key: str):

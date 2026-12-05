@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
 import StatusBar from './components/StatusBar';
 import TabBar from './components/TabBar';
 import AccountMenu from './components/AccountMenu';
@@ -9,12 +9,13 @@ import AppealsScreen from './screens/AppealsScreen';
 import AppealDetail from './screens/AppealDetail';
 import ChatScreen from './screens/ChatScreen';
 import LoginScreen from './screens/LoginScreen';
-import { getSession, getProfile, getToken, READ_ONLY } from './stand';
+import { getSessionIdentity, subscribeSession, getProfile, getToken, READ_ONLY } from './stand';
 import { proactiveHint } from './agent';
 
 // Макет приложения Мотива: Главная (данные со стенда), Поддержка, чат с агентом.
 export default function App() {
-  const [authed, setAuthed] = useState(() => !!getSession());
+  const sessionIdentity = useSyncExternalStore(subscribeSession, getSessionIdentity);
+  const authed = !!sessionIdentity;
   const [screen, setScreen] = useState('home');
   const [prev, setPrev] = useState('home');
   const [seed, setSeed] = useState(null);
@@ -23,43 +24,57 @@ export default function App() {
   const [profile, setProfile] = useState(null);
   const [profileError, setProfileError] = useState('');
   const [hint, setHint] = useState(null);
+  const [hintDismissed, setHintDismissed] = useState(false);
   const [menu, setMenu] = useState(false);
   const [topUp, setTopUp] = useState(false);
   const [highlightServices, setHighlightServices] = useState(false);
 
-  const loadProfile = useCallback(() => {
-    const session = getSession();
+  const profileRequest = useRef(0);
+  const loadProfile = useCallback(async () => {
+    const identity = getSessionIdentity();
+    if (!identity) return null;
+    const request = ++profileRequest.current;
+    const isCurrent = () => identity === getSessionIdentity() && request === profileRequest.current;
     setProfileError('');
-    return getProfile()
-      .then((p) => {
-        if (session?.msisdn !== getSession()?.msisdn || !getSession()) return null;
-        setProfile(p);
-        return p;
-      })
-      .catch((e) => {
-        if (!getSession() || session?.msisdn !== getSession()?.msisdn) {
-          if (!getSession()) setAuthed(false);
-          return null;
-        }
-        if (e.status === 401) { setAuthed(false); return null; }
-        setProfileError(e.message);
-        return null;
-      });
+    try {
+      const next = await getProfile();
+      if (!isCurrent()) return null;
+      setProfile(next);
+      return next;
+    } catch (error) {
+      if (isCurrent()) {
+        setProfileError(error.status ? error.message : 'Не удалось связаться со стендом.');
+      }
+      return null;
+    }
   }, []);
 
   useEffect(() => {
-    if (!authed) return;
     setProfile(null);
     setHint(null);
-    loadProfile().then((p) => {
-      if (p) {
-        const token = getToken();
-        proactiveHint({ profile: p, token }).then((next) => {
-          if (token === getToken()) setHint(next);
-        }).catch(() => {});
-      }
-    });
-  }, [authed, loadProfile]);
+    setHintDismissed(false);
+    if (!sessionIdentity) {
+      setMenu(false);
+      setSeed(null);
+      setResumeAppeal(null);
+      setAppealId(null);
+      setTopUp(false);
+      setScreen('home');
+      return;
+    }
+    loadProfile();
+  }, [sessionIdentity, loadProfile]);
+
+  useEffect(() => {
+    setHint(null);
+    if (!authed || !profile || hintDismissed || profileError) return undefined;
+    const token = getToken();
+    let active = true;
+    proactiveHint({ profile, token }).then((next) => {
+      if (active && sessionIdentity === getSessionIdentity() && token === getToken()) setHint(next);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [authed, sessionIdentity, profile, hintDismissed, profileError]);
 
   // Вернулись со страницы оплаты (или из «телефона абонента») — подтягиваем свежий профиль.
   useEffect(() => {
@@ -88,17 +103,6 @@ export default function App() {
   };
   const consumeResume = useCallback(() => setResumeAppeal(null), []);
   const consumeSeed = useCallback(() => setSeed(null), []);
-  const logout = () => {
-    setAuthed(false);
-    setProfile(null);
-    setHint(null);
-    setSeed(null);
-    setResumeAppeal(null);
-    setAppealId(null);
-    setTopUp(false);
-    setScreen('home');
-  };
-
   useEffect(() => {
     if (screen !== 'chat' && screen !== 'appeals' && screen !== 'appeal') return undefined;
     window.history.pushState({ screen }, '');
@@ -116,7 +120,7 @@ export default function App() {
         <div className="screen">
           <StatusBar />
           {!authed && (READ_ONLY || process.env.REACT_APP_MOTIV_DEMO === '1'
-            ? <LoginScreen onLogin={() => { setScreen('home'); setAuthed(true); }} />
+            ? <LoginScreen onLogin={() => { setScreen('home'); }} />
             : <p className="version">Откройте поддержку в приложении Мотива.</p>)}
 
           {authed && screen === 'home' && (
@@ -124,8 +128,9 @@ export default function App() {
               <HomeScreen profile={profile} error={profileError} hint={hint}
                 highlightServices={highlightServices}
                 onHighlightServicesDone={() => setHighlightServices(false)}
-                onHint={(h) => goChat(h.message || null, 'home')} onOpenMenu={() => setMenu(true)}
+                onHint={(h) => { setHintDismissed(true); goChat(h.message || null, 'home'); }} onOpenMenu={() => setMenu(true)}
                 onTopUp={READ_ONLY ? undefined : () => setTopUp(true)} />
+              {profileError && <button type="button" className="btn-fill" onClick={loadProfile}>Повторить попытку</button>}
               <TabBar active="home" onNavigate={setScreen} />
             </>
           )}
@@ -164,8 +169,8 @@ export default function App() {
               onProfileChanged={loadProfile}
             />
           )}
-          {topUp && <TopUpSheet onClose={() => setTopUp(false)} onDone={() => { setTopUp(false); loadProfile(); }} />}
-          {menu && <AccountMenu onClose={() => setMenu(false)} onChanged={loadProfile} onLogout={() => { setMenu(false); logout(); }} />}
+          {authed && topUp && <TopUpSheet onClose={() => setTopUp(false)} onDone={() => { setTopUp(false); loadProfile(); }} />}
+          {authed && menu && <AccountMenu onClose={() => setMenu(false)} onChanged={loadProfile} onLogout={() => setMenu(false)} />}
         </div>
       </div>
     </div>

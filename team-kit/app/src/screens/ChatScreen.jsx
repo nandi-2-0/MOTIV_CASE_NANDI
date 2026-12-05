@@ -263,11 +263,16 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
     else if (b.kind === 'handoff') doHandoff(b);
   };
 
-  const onServiceDone = (r) => {
+  const onServiceDone = async (r, action) => {
+    const token = getToken();
+    const serviceId = Number(sheet.service_id);
     setSheet(null);
-    push({ role: 'assistant', system: true, text: r ? `✅ ${r.message}` :
-      'Проверьте состояние услуги и при необходимости запросите её в чате заново.' });
-    onProfileChanged?.();
+    const updated = await onProfileChanged?.();
+    if (getToken() !== token) return;
+    const service = updated?.available_services?.find(item => Number(item.id) === serviceId);
+    const verified = r?.ok && service?.is_active === (action === 'activate');
+    push({ role: 'assistant', system: true, text: verified ? r.message :
+      'Изменение услуги пока не подтверждено свежими данными профиля.' });
   };
 
   const copy = (m) => {
@@ -400,7 +405,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
       </div>
 
       {topUp && <TopUpSheet amount={topUp.amount} onClose={() => setTopUp(null)}
-        onDone={() => { setTopUp(null); push({ role: 'assistant', system: true, text: 'Если вы оплатили на странице оплаты, баланс уже обновился.' }); onProfileChanged?.(); }} />}
+        onDone={() => { setTopUp(null); push({ role: 'assistant', system: true, text: 'Зачисление по этой ссылке подтверждено.' }); onProfileChanged?.(); }} />}
       {sheet && <ServiceSheet button={sheet} onDone={onServiceDone} onClose={() => setSheet(null)} />}
     </>
   );

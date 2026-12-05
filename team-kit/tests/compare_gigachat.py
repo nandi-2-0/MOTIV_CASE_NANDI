@@ -116,7 +116,7 @@ async def probe(client, case, *, offline=None):
             events = decode_events(response)
             if not events or events[0]["type"] != "status":
                 raise ValueError(f"{row}: отсутствует статус SSE")
-        health = None if offline else (await client.get("/health")).json()
+        health = None if offline else await diagnostics(client)
         trace = offline.state.metrics[-1] if offline else health["last_chat"]
         return (grade(case, events, trace), summarize(events), trace), health
     finally:
@@ -180,6 +180,16 @@ def write_report(destination, cases, records, initial, last):
     return outcomes, recovered, regressed, failures
 
 
+async def diagnostics(client):
+    import os
+    token = os.environ.get("MOTIV_DIAGNOSTICS_TOKEN", "").strip()
+    if not token:
+        raise ValueError("Задайте отдельный MOTIV_DIAGNOSTICS_TOKEN для служебной диагностики")
+    response = await client.get("/internal/status", headers={"Authorization": "Bearer " + token})
+    response.raise_for_status()
+    return response.json()
+
+
 async def run(args):
     cases = load_cases(args.cases)
     app = create_app(demo=True, model_mode="strong")
@@ -189,7 +199,7 @@ async def run(args):
         httpx.AsyncClient(base_url=args.url.rstrip("/") + "/", timeout=30, trust_env=False)
     ) as live:
         # Используем URL с префиксом /api. HTTPX сохраняет base_url при join.
-        start = (await live.get("/health")).json()["gigachat_trial"]
+        start = (await diagnostics(live))["gigachat_trial"]
         if start["remaining"] < 100:
             raise RuntimeError("В тестовой сборке осталось меньше 100 попыток")
         last = start

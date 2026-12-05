@@ -4,5 +4,8 @@ COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/ ./backend/
 RUN chmod +x backend/entrypoint.sh backend/migrate.sh
+RUN groupadd --system motiv && useradd --system --gid motiv --home-dir /app motiv
+ENV PYTHONDONTWRITEBYTECODE=1
+USER motiv
 EXPOSE 8000
 CMD ["./backend/entrypoint.sh"]

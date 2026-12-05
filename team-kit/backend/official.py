@@ -11,6 +11,7 @@ import httpx
 from fastapi import FastAPI, Request
 
 from .demo import SESSION_TOKEN, Session, Sessions, error
+from .security import contains_secret, security_text
 
 
 STAND_URL = "https://hackathon.motivtelecom.ru"
@@ -75,9 +76,10 @@ class OfficialStand(Sessions):
         return cls(values.get("MOTIV_STAND_CLIENT_ID"), values.get("MOTIV_STAND_CLIENT_SECRET"), knowledge=knowledge)
 
     def contains_credential(self, text, session):
+        text = security_text(text)
         return bool(
-            SESSION_TOKEN.search(text) or self.client_secret in text
-            or (session.stand_access_token and session.stand_access_token in text)
+            SESSION_TOKEN.search(text) or security_text(self.client_secret) in text
+            or (session.stand_access_token and security_text(session.stand_access_token) in text)
         )
 
     async def request(self, method, path, **kwargs):
@@ -153,8 +155,12 @@ def install_official(app: FastAPI, stand: OfficialStand):
         session = stand.session(request.headers.get("authorization"))
         if session is None:
             return error(401, 10121, "Сессия истекла, войдите заново.")
+        limits = app.state.limits
+        limits.check("official_read_subscriber", 120, 60, session.number)
+        limits.check("official_read_total", 600, 60)
         try:
-            payload = await stand.read(session, path, **params)
+            with limits.request_slot("official_read", session.number):
+                payload = await stand.read(session, path, **params)
         except StandError as exc:
             return error(exc.status, exc.code, str(exc))
         if stand.session(request.headers.get("authorization")) is not session:
@@ -163,14 +169,24 @@ def install_official(app: FastAPI, stand: OfficialStand):
 
     @app.post("/oauth/token")
     async def token(request: Request):
+        limits = app.state.limits
+        # Считаем и неверные входы; заголовки X-Forwarded-For здесь не доверенные.
+        source = request.client.host if request.client else "unknown"
+        limits.check("official_login_total", 120, 60)
+        limits.check("official_login_source", 30, 60, source)
         body = await request.body()
         if len(body) > 4096:
             return error(400, 10110, "Некорректный запрос на вход.")
-        values = parse_qs(body.decode("utf-8", errors="replace"))
+        try:
+            values = parse_qs(body.decode("utf-8", errors="replace"), max_num_fields=8)
+        except ValueError:
+            return error(400, 10110, "Некорректный запрос на вход.")
         number = stand_number(values.get("username", [""])[0])
         password = values.get("password", [""])[0]
-        if values.get("grant_type") != ["password"] or not number or not password:
+        if (values.get("grant_type") != ["password"] or not number or not password
+                or len(values.get("username", [])) != 1 or len(values.get("password", [])) != 1):
             return error(400, 10110, "Введите номер тестового абонента и пароль.")
+        limits.check("official_login_subscriber", 10, 300, number)
         try:
             return await stand.start_session(number, password)
         except StandError as exc:
@@ -191,6 +207,7 @@ def install_official(app: FastAPI, stand: OfficialStand):
         if not (session := stand.session(request.headers.get("authorization"))):
             return error(401, 10121, "Сессия истекла, войдите заново.")
         if (not q.strip() or len(q) > 250 or len(question) > 250 or not 1 <= limit <= 5
-                or stand.contains_credential(q, session) or stand.contains_credential(question, session)):
+                or stand.contains_credential(q, session) or stand.contains_credential(question, session)
+                or contains_secret(q) or contains_secret(question)):
             return error(400, 0, "Некорректный поисковый запрос.")
         return await read(request, "/kb/search", q=q, limit=limit, question=question)
