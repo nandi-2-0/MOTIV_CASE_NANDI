@@ -4,7 +4,7 @@ import useActionScope from '../components/useActionScope';
 import useDictation from '../useDictation';
 import { runAgent } from '../agent';
 import { closeAppeal, getSessionIdentity, getToken, handoff, resumeAppealChat, subscribeSession, withToken } from '../stand';
-import { IconBack, IconBot, IconSend, IconCopy, IconCheck } from '../icons';
+import { IconBack, IconBot, IconSend, IconCopy, IconCheck, IconChevronDown } from '../icons';
 import FoxJumping from '../components/FoxJumping';
 import ServiceSheet from '../components/ServiceSheet';
 import TopUpSheet from '../components/TopUpSheet';
@@ -17,6 +17,7 @@ const SUGGESTED = [
   { label: 'Почему списались деньги?', text: 'Почему списались деньги?' },
   { label: 'Сколько у меня осталось ГБ?', text: 'Сколько у меня осталось ГБ?' },
 ];
+const LATEST_MESSAGE_DISTANCE = 32;
 const now = () => new Date().toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
 let seq = 0;
 const nid = () => `${Date.now()}-${seq++}`;
@@ -75,6 +76,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   const [handoffOffer, setHandoffOffer] = useState(null);
   const [handoffPending, setHandoffPending] = useState(false);
   const [closeState, setCloseState] = useState(null);
+  const [showJump, setShowJump] = useState(false);
   const closing = useRef(false);
   const activeTurn = useRef(null);
   const actionScope = useActionScope();
@@ -86,6 +88,8 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   const draftRef = useRef(draftMessage);
   draftRef.current = draftMessage;
   const chatBodyRef = useRef(null);
+  const followLatest = useRef(true);
+  const previousContent = useRef({ messageId: null, followups: null, handoffOffer: null });
   const inputRef = useRef(null);
   const seeded = useRef(false);
   const { supported, listening, finishing, voiceError, startVoice, finishVoice, stopVoice } = useDictation((transcript) => {
@@ -94,9 +98,35 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
 
   useLayoutEffect(() => { resizeDraft(inputRef.current); }, [draftMessage]);
   useLayoutEffect(() => {
+    const latest = messages[messages.length - 1];
+    const previous = previousContent.current;
+    const updatedBelow = (latest?.role === 'assistant' && latest.id !== previous.messageId)
+      || (followups && followups !== previous.followups)
+      || (handoffOffer && handoffOffer !== previous.handoffOffer);
+    previousContent.current = { messageId: latest?.id, followups, handoffOffer };
+
+    if (followLatest.current) {
+      const body = chatBodyRef.current;
+      body.scrollTop = body.scrollHeight;
+      setShowJump(false);
+    } else if (updatedBelow) {
+      setShowJump(true);
+    }
+  }, [messages, waiting, busy, followups, handoffOffer, handoffPending, closeState]);
+
+  const trackScroll = (event) => {
+    const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+    followLatest.current = scrollHeight - clientHeight - scrollTop <= LATEST_MESSAGE_DISTANCE;
+    if (followLatest.current) setShowJump(false);
+  };
+
+  const jumpToLatest = () => {
     const body = chatBodyRef.current;
+    followLatest.current = true;
     body.scrollTop = body.scrollHeight;
-  }, [messages, waiting, followups, handoffOffer, handoffPending, closeState]);
+    body.focus({ preventScroll: true });
+    setShowJump(false);
+  };
 
   const push = (m) => {
     const id = nid();
@@ -199,6 +229,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   const sendMessage = useCallback(async (raw) => {
     const text = (raw !== undefined ? raw : draftRef.current).trim();
     if (!text || activeTurn.current || closing.current || closeState || listening || actionScope.pending()) return;
+    followLatest.current = true;
     setHandoffOffer(null);
     const turn = ++followupTurn.current;
     setFollowups(null);
@@ -386,6 +417,7 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
         onBack();
         return;
       }
+      followLatest.current = true;
       setMessages([]);
       setDraftMessage('');
       setPersona('assistant');
@@ -417,7 +449,8 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
         )}
       </div>
 
-      <div className="screen-body chat-body" ref={chatBodyRef}>
+      <div className="screen-body chat-body" ref={chatBodyRef} onScroll={trackScroll}
+        role="region" aria-label="Переписка" tabIndex={-1}>
         {messages.length === 0 && !waiting && (
           <div className="chat-empty">
             <div className="chat-empty-ic"><IconBot /></div>
@@ -518,6 +551,13 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
         )}
       </div>
 
+      {showJump && (
+        <div className="chat-jump">
+          <button type="button" onClick={jumpToLatest}>
+            К последним сообщениям <IconChevronDown aria-hidden="true" />
+          </button>
+        </div>
+      )}
       {voiceError && <p className="voice-error" role="status">{voiceError}</p>}
       {listening ? (
         <VoiceRecordingBar finishing={finishing} onCancel={stopVoice} onStop={finishVoice} />

@@ -406,6 +406,15 @@ button { font-family: inherit; }
 
 .chat-body { display: flex; flex-direction: column; min-height: 0; padding: 14px 14px 6px; background: var(--bg); }
 .chat-body > * { flex-shrink: 0; }
+.chat-jump { position: relative; flex: 0 0 0; z-index: 1; }
+.chat-jump button {
+  position: absolute; inset-inline-end: 14px; bottom: 10px;
+  max-width: calc(100% - 28px); min-height: 44px; padding: 8px 12px;
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 1px solid var(--orange); border-radius: 12px;
+  background: var(--inner); color: var(--text); font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.chat-jump svg { width: 16px; height: 16px; flex: 0 0 auto; color: var(--orange); }
 
 .msg {
   max-width: 82%; padding: 10px 13px; border-radius: 16px; font-size: 14px;
