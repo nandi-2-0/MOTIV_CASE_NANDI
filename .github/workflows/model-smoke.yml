@@ -56,7 +56,6 @@ jobs:
         env:
           PROVIDER: ${{ inputs.provider }}
         run: |
-          export MOTIV_TRIAL_USER="$(id -u):$(id -g)"
           docker compose -f docker-compose.yml -f "compose.$PROVIDER.yml" up --build -d
           python3 tests/smoke_provider.py "$PROVIDER"
       - name: Остановить тестовый стенд

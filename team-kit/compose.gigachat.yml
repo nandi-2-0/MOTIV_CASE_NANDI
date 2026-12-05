@@ -1,10 +1,9 @@
 services:
   app:
     ports: !override
-      - "127.0.0.1:3002:8080"
+      - "127.0.0.1:3002:80"
 
   agent:
-    user: "${MOTIV_TRIAL_USER:-10001:10001}"
     ports: !reset []
     environment:
       MOTIV_GIGACHAT_TEST: "1"
