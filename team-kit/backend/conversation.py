@@ -11,6 +11,7 @@ def reset_conversation(session):
     session.hotspot_facts = HotspotFacts()
     session.last_charge_scope = (None, None)
     session.last_payment_scope = (None, None)
+    session.pending_payment_verification = False
     session.shown_operations = ()
     session.shown_service_ids = ()
     session.diagnostic_step = ""

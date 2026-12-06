@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from .billing import Operation, Service, kopecks, parse_profile, rub
 from .conversation import reset_conversation
 from .fixtures import DEMO_PASSWORD, fixture_profiles
+from .models import ROAMING_SETUP_TOPIC
 from .security import SESSION_TOKEN, security_text
 from .support_continuity import HotspotFacts
 
@@ -40,6 +41,7 @@ class Session:
     hotspot_facts: HotspotFacts = field(default_factory=HotspotFacts)
     last_charge_scope: tuple[date | None, int | None] = (None, None)
     last_payment_scope: tuple[date | None, int | None] = (None, None)
+    pending_payment_verification: bool = False
     shown_operations: tuple[Operation, ...] = ()
     shown_service_ids: tuple[int, ...] = ()
     diagnostic_step: str = ""
@@ -161,6 +163,13 @@ class DemoStand(Sessions):
 KB = {
     "настройки apn режим модема": ("Настройки мобильного интернета", "В настройках мобильной сети проверьте, что выбрана SIM Мотива и включена передача данных. Проверьте точку доступа по инструкции оператора и перезапустите соединение."),
     "роуминг": ("Роуминг", "Перед поездкой проверьте доступность роуминга и условия для страны назначения. Тарифы за пределами домашнего региона зависят от страны и тарифа."),
+    ROAMING_SETUP_TOPIC: (
+        "Как пользоваться интернетом в роуминге?",
+        "Включите «Роуминг данных» в настройках мобильной сети для SIM МОТИВ. "
+        "Если телефон запрашивает точку доступа (APN), укажите inet.ycc.ru. "
+        "До включения проверьте условия для страны поездки. "
+        "[Инструкция МОТИВ](https://motivtelecom.ru/sverdlovsk_oblast/support#faq-category-12)",
+    ),
     "белые списки": ("Региональные ограничения", "При региональных ограничениях доступны сервисы из опубликованного списка. Срок восстановления зависит от решения уполномоченных органов."),
 }
 

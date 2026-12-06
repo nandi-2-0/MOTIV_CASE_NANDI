@@ -110,9 +110,9 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Звонок, 2,25 ₽", events[1]["text"])
             self.assertNotIn("Музыка без границ", events[1]["text"])
 
-    async def test_vague_request_does_not_trigger_model_guessed_diagnosis(self):
+    async def test_model_clarification_does_not_trigger_a_profile_read(self):
         trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
-            lambda request: mocked_response(classification("diagnose"))
+            lambda request: mocked_response(classification("clarify"))
         ))
         app = create_app(demo=True, trial=trial)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
@@ -122,9 +122,9 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Что именно не работает", events[1]["text"])
             self.assertEqual(app.state.metrics[-1]["reads"], [])
 
-    async def test_human_handoff_does_not_repeat_confirmation_from_an_ungrounded_refund(self):
+    async def test_human_handoff_preserves_context_until_confirmation(self):
         trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
-            lambda request: mocked_response(classification("refund", "operator"))
+            lambda request: mocked_response(classification("operator"))
         ))
         app = create_app(demo=True, trial=trial)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
@@ -135,6 +135,7 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([event["type"] for event in events], ["status", "handoff"])
             self.assertEqual(events[1]["question"], question)
             self.assertEqual(events[1]["intent"], "operator")
+            self.assertFalse(app.state.demo.tickets)
             ticket = await client.post("/handoff", headers=headers, json=events[1])
             ticket.raise_for_status()
             stored = app.state.demo.tickets[ticket.json()["ticket_id"]]
@@ -235,15 +236,34 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(trial.attempted, 2)
 
     async def test_model_keeps_known_task_when_another_needs_clarification(self):
-        payload = {**classification("packs"), "needs_review": True,
-                   "parameters": {"packs": {"data": "гигабайты"}}}
+        payload = {**classification("packs", "clarify"), "needs_review": True,
+                   "parameters": {"packs": {"data": "гигабайты"}, "clarify": {"target": "кое-что"}}}
         trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
             lambda request: mocked_response(payload)
         ))
         route = await ModelRouter(mode="strong", strong=trial).route("Гигабайты покажи и объясни кое-что")
         self.assertEqual(route.source, "strong")
         self.assertEqual(route.intents, ("packs", "clarify"))
-        self.assertEqual(route.parameters, {"packs": {"data": "Гигабайты"}})
+        self.assertEqual(route.parameters, {"packs": {"data": "Гигабайты"}, "clarify": {"target": "кое-что"}})
+
+    async def test_payment_mode_is_used_from_validated_model_plan(self):
+        def provider(request):
+            data = json.loads(json.loads(request.content)["messages"][1]["content"])
+            mode = "verify" if "банка" in data["message"] else "history"
+            return mocked_response({**classification("payments"), "parameters": {"payments": {"mode": mode}}})
+
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(provider))
+        app = create_app(demo=True, trial=trial)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
+            headers = await login(client, "9000000008")
+            for prompt, expected in (
+                ("Сверь, дошло ли от банка", "На какую сумму был перевод?"),
+                ("Что там со входящими деньгами за последнее время?", "500,00 ₽"),
+            ):
+                events = decode_events(await client.post("/chat", headers=headers, json={"message": prompt}))
+                self.assertIn(expected, events[1].get("text", ""))
+                self.assertEqual(app.state.metrics[-1]["route"], "strong")
+                self.assertFalse(any(event.get("buttons") for event in events))
 
     async def test_composition_keeps_personal_facts_local_and_rejects_unverified_claims(self):
         outputs = iter((
@@ -286,15 +306,17 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(any(b["kind"] == "service" for e in events for b in e.get("buttons", [])), allow)
             self.assertFalse(any(row["path"].startswith("/services/") for row in app.state.demo.journal))
 
-    async def test_provider_mistaking_purchase_for_balance_cannot_erase_the_request(self):
-        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
-            lambda request: mocked_response(classification("packs"))
-        ))
+    async def test_model_service_proposal_requires_catalog_match_and_confirmation(self):
+        def provider(request):
+            user = json.loads(json.loads(request.content)["messages"][1]["content"])
+            return mocked_response(classification("activate", service_fragment=user["message"]))
+
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(provider))
         app = create_app(demo=True, trial=trial)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
             headers = await login(client, "9000000004")
             for prompt, expected in (
-                ("Накинь трёшку гигов, я уже согласен на 230 рублей", True),
+                ("Мне бы пакет 3 ГБ", True),
                 ("Подключи 30 ГБ", False),
                 ("Не подключай пакет 3 ГБ, просто покажи остаток", False),
             ):
@@ -317,17 +339,19 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
             }))
             self.assertIn("через меню", events[1]["text"])
             self.assertEqual(trial.attempted, 0)
-            events = decode_events(await client.post("/chat", headers=headers, json={"message": "Где мои деньги?"}))
+            question = "Чат уже исчерпал себя, хочу продолжить разговор с живым консультантом."
+            events = decode_events(await client.post("/chat", headers=headers, json={"message": question}))
             self.assertEqual(trial.attempted, 1)
-            self.assertFalse(any(event["type"] == "handoff" for event in events))
-            events = decode_events(await client.post("/chat", headers=headers, json={
-                "message": "Оператор не нужен. Сам разберусь.",
-            }))
-            self.assertFalse(any(event["type"] == "handoff" for event in events))
+            handoff, = [event for event in events if event["type"] == "handoff"]
+            self.assertEqual(handoff["question"], question)
+            trace = app.state.metrics[-1]
+            self.assertEqual(trace["classified_intents"], ["operator"])
+            self.assertEqual(trace["executed_tasks"], ["operator"])
+            self.assertFalse(app.state.demo.tickets)
 
     async def test_explicit_refund_decline_blocks_handoff_with_or_without_model(self):
         for trial in (None, DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
-            lambda request: mocked_response(classification("refund"))
+            lambda request: mocked_response(classification("charges"))
         ))):
             app = create_app(demo=True, trial=trial)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
@@ -336,6 +360,24 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
                     "message": "Я хочу разобраться с подпиской, деньги назад не прошу.",
                 }))
                 self.assertFalse(any(event["type"] == "handoff" for event in events))
+
+    async def test_accepted_plan_is_not_reclassified_even_when_local_rules_disagree(self):
+        plan = classification("service_price", "operator")
+        plan["parameters"] = {"service_price": {"target": "пакет 3 ГБ"}}
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
+            lambda request: mocked_response(plan)
+        ))
+        app = create_app(demo=True, trial=trial)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
+            headers = await login(client, "9000000008")
+            prompt = "Сколько денег попросят за пакет 3 ГБ? Дальше хотелось бы поговорить с живыми людьми."
+            events = decode_events(await client.post("/chat", headers=headers, json={"message": prompt}))
+            self.assertTrue(any("230,00 ₽" in event.get("text", "") for event in events))
+            self.assertTrue(any(event["type"] == "handoff" for event in events))
+            trace = app.state.metrics[-1]
+            self.assertEqual(trace["classified_intents"], ["service_price", "operator"])
+            self.assertEqual(trace["classified_intents"], trace["executed_tasks"])
+            self.assertFalse(app.state.demo.tickets)
 
     async def test_exact_refund_scope_and_explicit_service_hold(self):
         def provider(request):
@@ -361,12 +403,12 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("49,90 ₽", handoff["summary"])
             self.assertNotIn("52,15 ₽", handoff["summary"])
 
-    async def test_paid_output_can_miss_diagnosis_and_roaming_followup_stays_grounded(self):
+    async def test_model_diagnosis_and_package_read_both_execute(self):
         def provider(request):
             user = json.loads(json.loads(request.content)["messages"][1]["content"])
             if user["message"] == "Как работает роуминг?":
                 return mocked_response({**classification("kb"), "kb_query": "роуминг"})
-            return mocked_response(classification("packs"))
+            return mocked_response(classification("diagnose", "packs"))
 
         trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(provider))
         app = create_app(demo=True, trial=trial)
@@ -375,7 +417,9 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
             prompt = "Мобила перестала грузить. Если гигов ноль — докинь 3 ГБ, а если они есть — скажи сколько"
             events = decode_events(await client.post("/chat", headers=headers, json={"message": prompt}))
             self.assertEqual(app.state.metrics[-1]["reason"], 8)
-            self.assertTrue(any("Осталось 5,25 ГБ" in event.get("text", "") for event in events))
+            card = next(event for event in events if event["type"] == "card")
+            self.assertIn("5.25 ГБ", {row["value"] for row in card["rows"]})
+            self.assertEqual(app.state.metrics[-1]["executed_tasks"], ["diagnose", "packs"])
             self.assertFalse(any(b["kind"] == "service" for e in events for b in e.get("buttons", [])))
             await client.post("/chat", headers=headers, json={"message": "Как работает роуминг?"})
             events = decode_events(await client.post("/chat", headers=headers, json={
