@@ -15,9 +15,6 @@ if ! flock -w 600 9; then
   exit 1
 fi
 
-# После захвата lock — безопасный stale lock от упавшего git
-rm -f "$REPO/.git/index.lock"
-
 if [[ ! -s "$APP/.secrets/motiv_stand.env" ]]; then
   echo "На сервере отсутствует секрет API Мотива." >&2
   exit 1
@@ -34,12 +31,15 @@ if [[ "${SKIP_IF_CURRENT:-0}" == "1" ]]; then
 fi
 
 git checkout "$REF"
-git reset --hard "origin/$REF"
-
-chmod +x "$APP/deploy/deploy.sh" "$APP/deploy/cron-deploy.sh" 2>/dev/null || true
+git merge --ff-only "origin/$REF"
+revision="$(git rev-parse HEAD)"
+if [[ "$revision" != "$(git rev-parse "origin/$REF")" ]] || ! git -c core.fileMode=false diff --quiet HEAD --; then
+  echo "Рабочая копия развёртывания отличается от origin/$REF." >&2
+  exit 1
+fi
 
 cd "$APP"
-export MOTIV_BUILD_REVISION="$(git rev-parse HEAD)"
+export MOTIV_BUILD_REVISION="$revision"
 docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
 
 # Postgres + миграции + агент (healthcheck ждёт uvicorn после alembic).
@@ -50,6 +50,7 @@ health=$(curl -fsS --retry 24 --retry-delay 2 --retry-all-errors \
   http://127.0.0.1:3011/api/health)
 echo "$health" | grep -Eq '"stand"[[:space:]]*:[[:space:]]*"official"'
 echo "$health" | grep -Eq '"appeals"[[:space:]]*:[[:space:]]*true'
+echo "$health" | grep -Eq "\"build_sha\"[[:space:]]*:[[:space:]]*\"$revision\""
 # Маршрут истории есть (без сессии → 401, не 404).
 appeals_code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3011/api/appeals || true)
 if [[ "$appeals_code" != "401" ]]; then
