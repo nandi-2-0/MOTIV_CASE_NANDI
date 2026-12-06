@@ -43,6 +43,13 @@ jobs:
           docker compose run --rm --no-deps -e MOTIV_DATABASE_URL= -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s tests -q
           docker compose run --rm --no-deps -e MOTIV_DATABASE_URL= -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s evaluation/tests -q
           node --test app/tests/stand-session.test.cjs
+      - name: Проверить React
+        working-directory: team-kit/app
+        env:
+          CI: "true"
+        run: |
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/react-scripts test --watchAll=false --runInBand
       - name: Проверить SSE и пользовательский сценарий
         run: |
           python3 -m pip install httpx==0.29.0
