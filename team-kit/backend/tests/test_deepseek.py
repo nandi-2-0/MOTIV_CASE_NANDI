@@ -57,6 +57,33 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(blocked.simulated)
         self.assertEqual(trial.status()["attempted"], 1)
 
+    async def test_topup_plan_opens_payment_form_without_creating_payment(self):
+        def provider(request):
+            user = json.loads(json.loads(request.content)["messages"][1]["content"])
+            plan = classification("topup")
+            if "300 ₽" in user["message"]:
+                plan["parameters"] = {"topup": {"amount": "300 ₽"}}
+            elif "не решил" not in user["message"]:
+                plan["parameters"] = {"topup": {"amount": "700 ₽"}}
+            return mocked_response(plan)
+
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(provider))
+        app = create_app(demo=True, trial=trial)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
+            headers = await login(client, "9000000008")
+            for prompt, expected in (
+                ("Хочу внести деньги, сумму пока не решил", None),
+                ("Закинь на баланс 300 ₽", 300),
+                ("Открой форму, сумму выберу сам", None),
+            ):
+                events = decode_events(await client.post("/chat", headers=headers, json={"message": prompt}))
+                button, = [button for event in events for button in event.get("buttons", ())]
+                self.assertEqual(button["kind"], "topup")
+                self.assertEqual(button.get("amount"), expected)
+                self.assertEqual(app.state.metrics[-1]["executed_tasks"], ["topup"])
+            self.assertFalse(app.state.demo.payments)
+            self.assertFalse(any(row["path"] == "/payment/link" for row in app.state.demo.journal))
+
     async def test_optional_chat_trace_records_decisions_without_customer_data(self):
         trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
             lambda request: mocked_response(classification("balance"))

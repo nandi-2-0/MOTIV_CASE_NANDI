@@ -14,7 +14,7 @@ from .intent_graph import retrieve_intent
 
 
 INTENTS = frozenset({
-    "balance", "coverage", "tariff", "packs", "next_charge", "charges", "payments", "diagnose",
+    "balance", "coverage", "tariff", "packs", "next_charge", "charges", "payments", "topup", "diagnose",
     "activate", "deactivate", "refund", "operator", "kb", "clarify", "off_topic",
     "service_price", "service_options", "debt", "connection_blockers", "number_block",
     "nearest_office",
@@ -25,6 +25,7 @@ READ_PARAMETERS = {
     "charges": {"period", "amount", "target"},
     "refund": {"period", "amount", "target"},
     "payments": {"period", "amount", "mode"},
+    "topup": {"amount"},
     "operator": {"period", "amount", "reason"},
     "packs": {"data", "minutes", "sms"},
     "service_price": {"target"},
@@ -696,6 +697,16 @@ def handoff_grounded(text: str, previous: tuple[str, ...], intent: str) -> bool:
     return False
 
 
+def topup_requested(text):
+    return bool(re.fullmatch(
+        r"(?:(?:я\s+)?(?:хочу|мне\s+нужно|можно)\s+)?(?:пополн(?:и(?:те)?|ить)\s*"
+        r"(?:(?:мне|мой)\s+)?(?:баланс|сч[её]т)?|(?:закинь|положи)\w*\s+(?:деньги\s+)?на\s+сч[её]т)"
+        r"(?:\s*[,—-]?\s*(?:на\s+)?\d{1,8}(?:[.,]\d{1,2})?\s*(?:₽|руб\w*)?)?"
+        r"(?:\s*[,—-]?\s*(?:я хз|не знаю сколько|сумму еще не выбрал[аи]?))?[.!?]*",
+        _normalize(text).strip(),
+    ))
+
+
 def _known_intents(segment: str, previous: tuple[str, ...]) -> list[str]:
     labels = []
     proposed_refund = refund_requested(segment, previous)
@@ -862,7 +873,7 @@ def _classify(message: str, previous: tuple[str, ...], *, broad: bool) -> dict:
     for segment in filter(None, (part.strip() for part in _SEGMENTS.split(message))):
         normalized = _normalize(segment)
         direct = direct_profile_route(segment)
-        labels = list(direct.intents) if direct else [
+        labels = list(direct.intents) if direct else ["topup"] if topup_requested(segment) else [
             intent for intent in _known_intents(normalized, previous) if intent != "diagnose"
         ]
         intents.extend(labels)

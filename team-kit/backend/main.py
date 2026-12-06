@@ -261,7 +261,9 @@ def service_button(stand, session, profile, service_id, action):
             "proposal_id": stand.proposal(session, service, action)}
 
 
-def topup(amount):
+def topup(amount=None):
+    if amount is None:
+        return {"kind": "topup", "label": "Пополнить баланс"}
     return {"kind": "topup", "label": f"Пополнить на {rub(amount)}", "amount": amount / 100}
 
 
@@ -1201,6 +1203,20 @@ async def respond(app, session, revision, authorization, text, trace):
                 checked_facts[intent] = answer
             elif intent == "refund_declined":
                 events.append(message("Запрос на возврат не оформляю."))
+            elif intent == "topup":
+                if stand.read_only:
+                    events.append(message("В этом режиме пополнение недоступно."))
+                else:
+                    fields = parameters.get(intent, {})
+                    amount = amount_parameter(fields.get("amount", ""))
+                    if not model_selected and {"balance", "topup"}.issuperset(intents):
+                        match = re.search(r"(?<![\d.,-])(\d{1,8}(?:[.,]\d{1,2})?)\s*(?:₽|руб\w*)?[.!?]*\s*$", current_message)
+                        if match:
+                            amount = amount_parameter(match[1])
+                    if amount is not None and amount >= 100:
+                        events.append(message("Проверьте сумму в форме и продолжите к оплате.", [topup(amount)]))
+                    else:
+                        events.append(message("Выберите сумму в форме пополнения. Минимум — 1 ₽.", [topup()]))
             elif intent == "connection_focus":
                 events.append(message("Мобильный интернет работает. Что именно не получается со звонками: "
                                       "вам не могут дозвониться или вы не можете позвонить сами?"))
