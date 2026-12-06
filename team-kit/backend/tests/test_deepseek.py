@@ -84,6 +84,30 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.state.demo.payments)
             self.assertFalse(any(row["path"] == "/payment/link" for row in app.state.demo.journal))
 
+    async def test_requested_topup_amount_takes_priority_over_diagnostic_minimum(self):
+        plan = classification("diagnose", "topup")
+        plan["parameters"] = {"topup": {"amount": "139 руб"}}
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
+            lambda request: mocked_response(plan)
+        ))
+        app = create_app(demo=True, trial=trial)
+        app.state.demo.profiles["9000000005"]["billing"]["balance"] = [{"sum": "-50.00"}]
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
+            headers = await login(client, "9000000005")
+
+            async def amounts(prompt):
+                events = decode_events(await client.post("/chat", headers=headers, json={"message": prompt}))
+                return [button["amount"] for event in events for button in event.get("buttons", ())
+                        if button["kind"] == "topup"]
+
+            self.assertEqual(await amounts("Почему не работает интернет?"), [60])
+            self.assertEqual(await amounts("хочу пополнить баланс на 139 руб"), [139])
+            self.assertEqual(await amounts("Пополните мой счёт на 150,50 ₽"), [150.50])
+            self.assertEqual(trial.attempted, 0)
+            self.assertEqual(await amounts("Почему интернет завис и можно внести 139 руб?"), [139])
+            self.assertEqual(trial.attempted, 1)
+            self.assertFalse(app.state.demo.payments)
+
     async def test_optional_chat_trace_records_decisions_without_customer_data(self):
         trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
             lambda request: mocked_response(classification("balance"))

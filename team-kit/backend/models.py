@@ -697,14 +697,24 @@ def handoff_grounded(text: str, previous: tuple[str, ...], intent: str) -> bool:
     return False
 
 
-def topup_requested(text):
-    return bool(re.fullmatch(
+def _topup_command(text):
+    return re.fullmatch(
         r"(?:(?:я\s+)?(?:хочу|мне\s+нужно|можно)\s+)?(?:пополн(?:и(?:те)?|ить)\s*"
         r"(?:(?:мне|мой)\s+)?(?:баланс|сч[её]т)?|(?:закинь|положи)\w*\s+(?:деньги\s+)?на\s+сч[её]т)"
-        r"(?:\s*[,—-]?\s*(?:на\s+)?\d{1,8}(?:[.,]\d{1,2})?\s*(?:₽|руб\w*)?)?"
+        r"(?:\s*[,—]?\s*(?:на\s+)?(?P<amount>\d{1,8}(?:[.,]\d{1,2})?)\s*(?:₽|руб\w*\.?)?)?"
         r"(?:\s*[,—-]?\s*(?:я хз|не знаю сколько|сумму еще не выбрал[аи]?))?[.!?]*",
         _normalize(text).strip(),
-    ))
+    )
+
+
+def topup_requested(text):
+    return _topup_command(text) is not None
+
+
+def explicit_topup_amount(text):
+    """Recognize only a standalone command with a literal amount."""
+    match = _topup_command(text)
+    return match["amount"] if match else None
 
 
 def _known_intents(segment: str, previous: tuple[str, ...]) -> list[str]:

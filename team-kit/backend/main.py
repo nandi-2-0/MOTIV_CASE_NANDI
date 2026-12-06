@@ -42,7 +42,7 @@ from .models import (
     DAY_WORDS, ROAMING_SETUP_TOPIC, TRAFFIC_EXHAUSTED, ModelRouter, Route, ambiguous_fault, catalog_scope_requested, coverage_requested,
     diagnostic_retry, direct_profile_route,
     direct_refund_reference, direct_roaming_followup, direct_traffic_offer,
-    handoff_grounded, operator_contacts_requested, operator_handoff_preference, payment_history_query, payment_problem, payment_verification_requested, refund_reference,
+    explicit_topup_amount, handoff_grounded, operator_contacts_requested, operator_handoff_preference, payment_history_query, payment_problem, payment_verification_requested, refund_reference,
     payment_read_declined, self_service_deactivation_requested,
     requested_horizon, requested_pack_units, requested_traffic_offer, roaming_followup_question, schedule_followup,
     service_changes_declined,
@@ -894,9 +894,12 @@ async def respond(app, session, revision, authorization, text, trace):
                "Что меняется после выключения и включения мобильных данных?",
         }
         return [message(questions[min(session.unresolved_turns, 2)])]
-    route = direct_profile_route(text)
+    requested_topup = explicit_topup_amount(current_message)
+    route = (Route(("topup",), False, "", "rules", (), 0,
+                   parameters={"topup": {"amount": requested_topup}})
+             if requested_topup is not None else direct_profile_route(text))
     record("direct_route", candidates=list(route.intents) if route else [])
-    selection = "direct_rule"
+    selection = "explicit_topup" if requested_topup is not None else "direct_rule"
     if route is None and compare_offers:
         route = Route(("service_options",), False, "", "rules", (), 0)
         selection = "shown_service_options"
@@ -1209,10 +1212,6 @@ async def respond(app, session, revision, authorization, text, trace):
                 else:
                     fields = parameters.get(intent, {})
                     amount = amount_parameter(fields.get("amount", ""))
-                    if not model_selected and {"balance", "topup"}.issuperset(intents):
-                        match = re.search(r"(?<![\d.,-])(\d{1,8}(?:[.,]\d{1,2})?)\s*(?:₽|руб\w*)?[.!?]*\s*$", current_message)
-                        if match:
-                            amount = amount_parameter(match[1])
                     if amount is not None and amount >= 100:
                         events.append(message("Проверьте сумму в форме и продолжите к оплате.", [topup(amount)]))
                     else:
@@ -1278,6 +1277,8 @@ async def respond(app, session, revision, authorization, text, trace):
                     stand, session, profile,
                     offer_changes=allow_service_offers and selection != "diagnostic_cause_followup",
                 )
+                if "topup" in intents and event.get("buttons"):
+                    event["buttons"] = [button for button in event["buttons"] if button["kind"] != "topup"]
                 if selection == "diagnostic_cause_followup" and trace["reason"] == 7:
                     event["text"] = "Причина в отдельной услуге. " + event["text"]
                 if selection == "restoration_amount" and trace["reason"] in {3, 5}:
