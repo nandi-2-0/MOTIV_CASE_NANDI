@@ -578,6 +578,17 @@ def payment_problem(text: str) -> bool:
     return _has(_PAYMENT_PROBLEM, _normalize(text))
 
 
+def payment_read_declined(text: str) -> bool:
+    read = r"(?:провер[яи]ть|смотреть|посмотреть|выводить|показывать)"
+    refusal = r"не\s+(?:хочу|надо|нужно|требуется)"
+    declined = (rf"\b(?:{refusal}(?:\s+\w+){{0,3}}\s+{read}|{read}\s+{refusal}|"
+                r"не\s+(?:проверяйте|показывайте))\b")
+    clauses = [clause for clause in _service_clauses(_normalize(text))
+               if _has(_PAYMENT_ITEM, clause)
+               and any(_has(pattern, clause) for pattern in (_PAYMENT_HISTORY, _PAYMENT_QUERY, declined))]
+    return bool(clauses) and all(_has(declined, clause) for clause in clauses)
+
+
 def payment_history_query(text: str) -> str:
     clauses = _service_clauses(text)
     candidates = [clause for clause in clauses if _has(_PAYMENT_ITEM, _normalize(clause))]

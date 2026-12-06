@@ -43,7 +43,7 @@ from .models import (
     diagnostic_retry, direct_profile_route,
     direct_refund_reference, direct_roaming_followup, direct_traffic_offer,
     handoff_grounded, operator_contacts_requested, operator_handoff_preference, payment_history_query, payment_problem, payment_verification_requested, refund_reference,
-    self_service_deactivation_requested,
+    payment_read_declined, self_service_deactivation_requested,
     requested_horizon, requested_pack_units, requested_traffic_offer, roaming_followup_question, schedule_followup,
     service_changes_declined,
 )
@@ -1039,6 +1039,9 @@ async def respond(app, session, revision, authorization, text, trace):
         if routing_text != text:
             # Parameter fragments must belong to this turn or the retained request.
             text = routing_text
+    if "payments" in route.intents and payment_read_declined(current_message):
+        route = replace(route, intents=tuple(intent for intent in route.intents if intent != "payments") or ("clarify",))
+        record("route_adjustment", reason="payment_read_declined", selected=list(route.intents))
     record("route_selection", selected=list(route.intents), reason=selection)
     model_selected = route.model_plan is not None
     operator_authorized = "operator" in route.intents and (
