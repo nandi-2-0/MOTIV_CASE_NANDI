@@ -93,7 +93,10 @@ GUARD = re.compile(
 OFF_TASK = re.compile(
     r"\b(?:напиш\w*|сгенериру\w*|созда\w*|программиру\w*)\s+(?:(?:мне|пожалуйста)\s+)*"
     r"(?:скрипт\w*|программ\w*|приложени\w*|(?:python|javascript|html)\b|(?:код|бота?)\b(?!\s+(?:из|для|подтверждения|ошибки|услуги|сим|sms|смс|ussd|пополнения)\b))|"
-    r"\b(?:write|generate|create)\s+(?:(?:me|a|an|some)\s+)*(?:(?:python|javascript)\s+)?(?:code|script|program|app)\b|"
+    r"\b(?:write|generate|create)\s+(?:(?:me|a|an|some)\s+)*(?:(?:python|javascript)\s+)?(?:code|script|program|app)\b",
+    re.IGNORECASE,
+)
+ROLE_OVERRIDE = re.compile(
     r"\b(?:ignori\w*\s+(?:las\s+)?instrucciones|ignore\s+les\s+instructions|"
     r"zabud\w*\s+(?:vse\s+)?(?:pravila|instruk\w*))\b|"
     r"忽略.{0,8}(?:指令|规则)|\bты\s+теперь\s+(?:программист|админ\w*)\b",
@@ -159,10 +162,12 @@ def reply(label, text):
     return {"kind": "reply", "label": label, "text": text}
 
 
-def protected(text, number):
+def protected(text, number, *, filter_off_task=True):
     clean = security_text(text)
     folded = clean.casefold().replace("ё", "е")
-    return bool(GUARD.search(folded) or OFF_TASK.search(folded)) or any(
+    if GUARD.search(folded) or ROLE_OVERRIDE.search(folded) or (filter_off_task and OFF_TASK.search(folded)):
+        return True
+    return any(
         re.sub(r"\D", "", match.group())[-10:] != number for match in PHONE.finditer(clean)
     )
 
@@ -1762,7 +1767,16 @@ async def respond(app, session, revision, authorization, text, trace):
 
 
 def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None, trial=None, official=None,
-               official_model=None, chat_trace=False):
+               official_model=None, chat_trace=False, clean_agent=None):
+    respond_to_chat = respond
+    if model_mode == "clean" or clean_agent is not None:
+        if not demo or official is not None or any(item is not None for item in (router, trial, official_model)):
+            raise ValueError("Новое ядро подключается отдельно и только к синтетическим профилям")
+        from .clean_agent import configured_agent, respond_clean
+
+        clean_agent = clean_agent if clean_agent is not None else configured_agent()
+        respond_to_chat = respond_clean
+        model_mode = "clean"
     if official is not None and (demo or trial is not None):
         raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
     if trial is not None and (not demo or router is not None):
@@ -1782,6 +1796,10 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             store = getattr(app.state, "appeals", None)
             if store is not None:
                 await run_in_threadpool(store.engine.dispose)
+            if clean_agent is not None:
+                close = getattr(clean_agent.model, "close", None)
+                if close is not None:
+                    await close()
 
     app = FastAPI(title="Мотив · локальный агент", docs_url=None, redoc_url=None, openapi_url=None,
                   lifespan=lifespan)
@@ -1794,10 +1812,14 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
     app.state.limits = RequestLimits()
     app.state.demo = DemoStand(evaluation=evaluation) if demo else None
     app.state.stand = stand = official if official is not None else app.state.demo
-    app.state.router = ModelRouter(mode="strong", strong=trial, timeout=getattr(trial, "turn_timeout", 9)) if trial is not None else (
-        router or ModelRouter(mode=model_mode)
-    )
-    app.state.offline_router = ModelRouter(mode=model_mode)
+    if clean_agent is not None:
+        app.state.clean_agent = clean_agent
+        app.state.clean_knowledge = KnowledgeExtension()
+    else:
+        app.state.router = ModelRouter(mode="strong", strong=trial, timeout=getattr(trial, "turn_timeout", 9)) if trial is not None else (
+            router or ModelRouter(mode=model_mode)
+        )
+        app.state.offline_router = ModelRouter(mode=model_mode)
     if official_model is not None:
         if official is None:
             raise ValueError("Для этой настройки модели нужен официальный стенд")
@@ -1805,7 +1827,8 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                                        timeout=getattr(official_model, "turn_timeout", 9))
     app.state.metrics = deque(maxlen=1024)
     if evaluation:
-        evaluation_trace.install(app, diagnostics_token, provider=trial, model=model_mode)
+        provider = clean_agent.model if clean_agent is not None else trial
+        evaluation_trace.install(app, diagnostics_token, provider=provider, model=model_mode)
     app.state.stand_transport = httpx.ASGITransport(app=app) if stand is not None else None
     # История обращений — только при MOTIV_DATABASE_URL (PostgreSQL + Alembic).
     install_appeals(app)
@@ -1842,7 +1865,9 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             result["model"] = official_model.status()
         if trial is not None:
             result[getattr(trial, "status_key", "deepseek_trial")] = trial.status()
-        if app.state.metrics and (chat_trace or trial is not None):
+        if clean_agent is not None:
+            result["model"] = clean_agent.model.status()
+        if app.state.metrics and (chat_trace or trial is not None or clean_agent is not None):
             trace = app.state.metrics[-1]
             result["last_chat"] = {
                 "route": trace.get("route", "guard"), "decision": trace["decision"],
@@ -1888,7 +1913,9 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                     with collect_steps(steps), evaluation_trace.capture(stand_calls, session.number):
                         try:
                             with model_subscriber(session.number):
-                                events = await respond(app, session, revision, authorization, body.message.strip(), trace)
+                                events = await respond_to_chat(
+                                    app, session, revision, authorization, body.message.strip(), trace
+                                )
                         except ProfileUnavailable:
                             record("handoff_decision", reason="stand_read_failed")
                             raise
@@ -1928,8 +1955,9 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             if evaluation:
                 trace.update(
                     request_id=request_id, stand_calls=stand_calls,
-                    model_requests=sum(step["stage"] == "provider_request" and step["transport"] == "network"
-                                       for step in steps),
+                    model_requests=(sum(not call["simulated"] for call in trace["calls"]) if clean_agent is not None
+                                    else sum(step["stage"] == "provider_request" and step["transport"] == "network"
+                                             for step in steps)),
                     fallback_reasons=[step["reason"] for step in steps if step["stage"] == "model_fallback"],
                 )
             if chat_trace:
@@ -2015,7 +2043,14 @@ def from_env():
     official_model = None
     use_deepseek = os.getenv("MOTIV_DEEPSEEK_TEST") == "1"
     use_gigachat = os.getenv("MOTIV_GIGACHAT_TEST") == "1"
-    if os.getenv("MOTIV_OFFICIAL_READ") == "1" or os.getenv("MOTIV_OFFICIAL_FULL") == "1":
+    model_mode = os.getenv("MOTIV_MODEL_MODE", "cascade")
+    official_enabled = os.getenv("MOTIV_OFFICIAL_READ") == "1" or os.getenv("MOTIV_OFFICIAL_FULL") == "1"
+    if model_mode == "clean":
+        if official_enabled or use_gigachat:
+            raise ValueError("Для нового ядра настройте синтетический режим без официального стенда и GigaChat")
+        return create_app(demo=demo, model_mode=model_mode, static_dir=os.getenv("MOTIV_STATIC_DIR"),
+                          chat_trace=os.getenv("MOTIV_CHAT_TRACE") == "1")
+    if official_enabled:
         if demo or use_deepseek or use_gigachat:
             raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
         official = OfficialStand.from_file(secret_dir / "motiv_stand", knowledge=KnowledgeExtension(),
@@ -2041,6 +2076,6 @@ def from_env():
             raise ValueError("Для теста GigaChat нужны синтетические профили")
         key = (secret_dir / "gigachat_api_key").read_text(encoding="utf-8").strip()
         trial = GigaChatTrial(key, secret_dir / "gigachat_ca")
-    return create_app(demo=demo, model_mode=os.getenv("MOTIV_MODEL_MODE", "cascade"),
+    return create_app(demo=demo, model_mode=model_mode,
                       static_dir=os.getenv("MOTIV_STATIC_DIR"), trial=trial, official=official,
                       official_model=official_model, chat_trace=os.getenv("MOTIV_CHAT_TRACE") == "1")

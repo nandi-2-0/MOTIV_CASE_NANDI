@@ -10,6 +10,7 @@ React WebView получает события чата по SSE через nginx
 |---|---|---|
 | Offline | `docker-compose.yml` | Синтетические, имитация модели `cascade` или `strong` |
 | Live | Базовый Compose с `compose.deepseek.yml` или `compose.gigachat.yml` | Синтетические, реальный провайдер |
+| Новое ядро | Базовый Compose с `compose.deepseek.yml`, `MOTIV_MODEL_MODE=clean` | Синтетические, реальный DeepSeek |
 | Official read-only | Базовый Compose с `compose.official.yml` | Авторизованный стенд, операции изменения отключены |
 | Official full | Базовый Compose с `compose.full.yml` | Авторизованный стенд, действия человека с подтверждением |
 | Production | `docker-compose.prod.yml` | Официальный стенд через same-origin /api |
@@ -31,6 +32,21 @@ node --test app/tests/stand-session.test.cjs
 Для тестов истории задайте `MOTIV_DATABASE_URL` на выделенную тестовую PostgreSQL. Набор истории очищает таблицу в этой базе между тестами. Для комплексного smoke на чистом демо с PostgreSQL выполните `python -m evaluation.smoke --url http://127.0.0.1:3000/api`. Этот smoke подтверждает бесплатное подключение в синтетическом профиле. Демо ожидает исходный профиль 06 при запуске проверки.
 
 ## Живая модель
+
+Для запуска нового ядра укажите `MOTIV_MODEL_MODE=clean` в синтетическом окружении. Оно использует отдельный планировщик, проверяет план и формирует ответ из результатов серверных инструментов. При сбое модели чат возвращает проверенные данные, если инструмент успел их получить, и сообщает о сбое.
+
+```bash
+cd team-kit
+export MOTIV_MODEL_MODE=clean MOTIV_DEEPSEEK_KEY_FILE=/path/to/deepseek_api_key
+export MOTIV_EVALUATION=1 MOTIV_DIAGNOSTICS_TOKEN="$(openssl rand -hex 32)"
+export MOTIV_AGENT_TOTAL_CALL_LIMIT=20 MOTIV_BUILD_SHA="$(git rev-parse HEAD)"
+docker compose -p motiv-clean-live -f docker-compose.yml -f compose.deepseek.yml up -d --wait
+python -m evaluation.run --mode live --url http://127.0.0.1:3001/api --suite quick --max-calls 20
+```
+
+`MOTIV_AGENT_TOTAL_CALL_LIMIT` учитывает все сетевые попытки до перезапуска, включая повторы и тайм-ауты. При включённой оценке и пустом общем лимите берётся значение `MOTIV_AGENT_CALLS_PER_HOUR`.
+
+### Существующий режим
 
 DeepSeek строит план из разрешённой реплики и кратких меток недавних ходов. Валидный план исполняется напрямую. Для детализации модель может упорядочить фрагменты по типам, а сервер подставляет подтверждённые операции и суммы. При отклонённом выводе сервер возвращает исходные факты. `MOTIV_DEEPSEEK_TIMEOUT` ограничивает вызов, `MOTIV_DEEPSEEK_TURN_TIMEOUT` ограничивает классификацию, повтор и композицию в одном ходе.
 

@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from .agent_core.contracts import Dialogue
 from .billing import Operation, Service, kopecks, parse_profile, rub
 from .conversation import reset_conversation
 from .evaluation_trace import stand_call
@@ -55,6 +56,7 @@ class Session:
     proposals: dict[str, "Proposal"] = field(default_factory=dict)
     queries: dict = field(default_factory=dict)
     sms: list = field(default_factory=list)
+    dialogue: Dialogue = field(default_factory=Dialogue, repr=False)
 
 
 @dataclass
@@ -113,6 +115,7 @@ class Sessions:
     def revoke(self, session):
         self.tokens = {key: value for key, value in self.tokens.items() if value is not session}
         session.expires = 0
+        session.dialogue = Dialogue()
         session.revision += 1
 
 

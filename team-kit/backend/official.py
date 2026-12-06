@@ -11,8 +11,9 @@ from urllib.parse import quote, urlsplit
 import httpx
 from fastapi import FastAPI, Request
 
-from .billing import parse_profile
+from .billing import Service, parse_profile
 from .chat_diagnostics import record
+from .conversation import reset_conversation
 from .demo import CheckIn, ConfirmIn, Proposal, SESSION_TOKEN, Session, Sessions, error
 from .security import contains_secret, security_text
 from .support_continuity import HotspotFacts
@@ -43,6 +44,14 @@ def profile_number(profile):
 class OfficialSession(Session):
     stand_access_token: str = field(default="", repr=False)
     region: str = ""
+    pending_checks: set[str] = field(default_factory=set, repr=False)
+
+
+@dataclass(frozen=True)
+class OfficialConfirmation:
+    service: Service
+    action: str
+    expires: float
 
 
 class StandError(Exception):
@@ -281,7 +290,7 @@ def install_official(app: FastAPI, stand: OfficialStand):
         service_id, action = body.service_id, body.action
         proposal = session.proposals.get(body.proposal_id)
         if (not proposal or proposal.service.id != service_id or proposal.action != action
-                or proposal.expires <= monotonic()):
+                or proposal.expires <= monotonic() or body.proposal_id in session.pending_checks):
             return error(403, 10200, "Запросите предложение услуги заново.")
         revision = session.revision
         raw = await read(request, "/profile")
@@ -293,28 +302,55 @@ def install_official(app: FastAPI, stand: OfficialStand):
         service = profile.services.get(service_id)
         if service != proposal.service or not service.allows(action):
             return error(409, 10203, "Условия изменились. Запросите услугу в чате заново.")
-        if session.proposals.pop(body.proposal_id, None) is not proposal:
+        if (session.proposals.get(body.proposal_id) is not proposal
+                or body.proposal_id in session.pending_checks):
             return error(403, 10200, "Запросите предложение услуги заново.")
-        result = await perform(request, "/services/check", {"service_id": service_id, "action": action})
+        # Отмена удаляет предложение даже во время запроса к стенду.
+        session.pending_checks.add(body.proposal_id)
+        try:
+            result = await perform(request, "/services/check", {"service_id": service_id, "action": action})
+        finally:
+            session.pending_checks.discard(body.proposal_id)
+            current_proposal = session.proposals.pop(body.proposal_id, None)
+        if current_proposal is not proposal or proposal.expires <= monotonic():
+            return error(403, 10200, "Запросите предложение услуги заново.")
         if isinstance(result, dict) and isinstance(result.get("query_id"), str):
             ttl = result.get("code_expired_time")
             ttl = min(ttl, 300) if type(ttl) is int else 300
             now = monotonic()
-            session.queries = {key: query for key, query in session.queries.items() if query[2] > now}
-            session.queries[result["query_id"]] = (service_id, action, now + ttl)
+            session.queries = {
+                key: query for key, query in session.queries.items()
+                if isinstance(query, OfficialConfirmation) and query.expires > now
+            }
+            if ttl > 0:
+                session.queries[result["query_id"]] = OfficialConfirmation(proposal.service, action, now + ttl)
         return result
 
     @app.post("/services/confirm")
     async def confirm_service(request: Request, body: ConfirmIn):
-        session = stand.session(request.headers.get("authorization"))
+        authorization = request.headers.get("authorization")
+        session = stand.session(authorization)
         if session is None:
             return error(401, 10121, "Требуется вход.")
         query_id, code = body.query_id, body.verify_code
         query = session.queries.get(query_id)
-        if not query or query[2] <= monotonic():
+        if not isinstance(query, OfficialConfirmation) or query.expires <= monotonic():
+            session.queries.pop(query_id, None)
             return error(404, 10210, "Запрос услуги не найден или истёк.")
         if not re.fullmatch(r"[0-9]{6}", code):
             return error(400, 10213, "Введите шестизначный код.")
+        revision = session.revision
+        raw = await read(request, "/profile")
+        if not isinstance(raw, dict):
+            return raw
+        if stand.session(authorization) is not session or session.revision != revision:
+            return error(401, 10121, "Сессия изменилась.")
+        if session.queries.get(query_id) is not query or query.expires <= monotonic():
+            return error(404, 10210, "Запрос услуги не найден или истёк.")
+        service = parse_profile(raw).services.get(query.service.id)
+        if service != query.service or not service.allows(query.action):
+            session.queries.pop(query_id, None)
+            return error(409, 10203, "Условия изменились. Запросите услугу в чате заново.")
         result = await perform(request, "/services/confirm", {"query_id": query_id, "verify_code": code})
         if isinstance(result, dict) and result.get("ok"):
             session.queries.pop(query_id, None)
@@ -370,16 +406,11 @@ def install_official(app: FastAPI, stand: OfficialStand):
         result = await perform(request, "/reset", {})
         session = stand.session(request.headers.get("authorization"))
         if isinstance(result, dict) and result.get("ok") and session:
-            session.proposals.clear()
-            session.queries.clear()
-            session.previous = ()
-            session.support_facts.clear()
-            session.diagnostic_step = ""
-            session.shown_operations = ()
-            session.last_charge_scope = (None, None)
-            session.last_payment_scope = (None, None)
-            session.unresolved_turns = 0
-            session.pending_request = ""
+            for other in stand.tokens.values():
+                if other.number == session.number:
+                    reset_conversation(other)
+                    other.queries.clear()
+                    other.sms.clear()
         return result
 
     @app.get("/human/phone")

@@ -56,7 +56,7 @@ def install(app, token, *, provider, model):
         require(request)
         response.headers["Cache-Control"] = "no-store"
         status = provider.status() if provider is not None else {}
-        return {"schema": 1, "mode": "live" if provider else "offline",
+        return {"schema": 1, "mode": "live" if provider and not status.get("simulated", False) else "offline",
                 "build_sha": revision(), "model": status.get("model", model),
                 "call_limit": status.get("call_limit"), "attempted": status.get("attempted"),
                 "instance": instance}

@@ -1,9 +1,11 @@
 """Контекст разговора внутри действующей сессии абонента."""
 
+from .agent_core.contracts import Dialogue
 from .support_continuity import HotspotFacts
 
 
 def reset_conversation(session):
+    session.dialogue = Dialogue()
     session.previous = ()
     session.previous_kb = ""
     session.roaming_destination = ""
