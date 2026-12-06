@@ -1,7 +1,7 @@
 services:
   app:
     ports: !override
-      - "127.0.0.1:3001:80"
+      - "127.0.0.1:${MOTIV_WEB_PORT:-3001}:80"
 
   agent:
     user: "0:0"
@@ -10,10 +10,12 @@ services:
     ports: !reset []
     environment:
       MOTIV_DEEPSEEK_TEST: "1"
+      MOTIV_DEEPSEEK_CALL_LIMIT: ${MOTIV_DEEPSEEK_CALL_LIMIT:-20}
+      MOTIV_DEEPSEEK_SUBSCRIBER_CALL_LIMIT: ${MOTIV_EVAL_SUBSCRIBER_CALL_LIMIT:-5}
       MOTIV_DIAGNOSTICS_TOKEN: ${MOTIV_DIAGNOSTICS_TOKEN:-}
     secrets:
       - deepseek_api_key
 
 secrets:
   deepseek_api_key:
-    file: ./.secrets/deepseek_api_key
+    file: ${MOTIV_DEEPSEEK_KEY_FILE:-./.secrets/deepseek_api_key}

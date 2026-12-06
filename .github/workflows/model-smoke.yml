@@ -10,6 +10,15 @@ on:
           - gigachat
           - deepseek
         default: gigachat
+      suite:
+        description: Набор проверки на синтетических профилях
+        type: choice
+        options: [smoke, quick, all]
+        default: smoke
+      max_calls:
+        description: Предельное число попыток провайдера
+        type: number
+        default: 4
 
 permissions:
   contents: read
@@ -20,7 +29,7 @@ jobs:
   smoke:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: team-kit
@@ -55,11 +64,25 @@ jobs:
         shell: bash
         env:
           PROVIDER: ${{ inputs.provider }}
+          SUITE: ${{ inputs.suite }}
+          LIMIT: ${{ inputs.max_calls }}
         run: |
-          export MOTIV_DIAGNOSTICS_TOKEN="$(openssl rand -hex 32)"
+          [[ "$LIMIT" =~ ^[0-9]+$ ]] && test "$LIMIT" -ge 1 && test "$LIMIT" -le 350
+          export MOTIV_DIAGNOSTICS_TOKEN="$(openssl rand -hex 32)" MOTIV_EVALUATION=1 MOTIV_BUILD_SHA="$GITHUB_SHA"
+          export MOTIV_DEEPSEEK_CALL_LIMIT="$LIMIT" MOTIV_GIGACHAT_CALL_LIMIT="$LIMIT"
+          export MOTIV_EVAL_SUBSCRIBER_CALL_LIMIT="$LIMIT"
           echo "::add-mask::$MOTIV_DIAGNOSTICS_TOKEN"
-          docker compose -f docker-compose.yml -f "compose.$PROVIDER.yml" up --build -d
-          python3 tests/smoke_provider.py "$PROVIDER"
+          docker compose -f docker-compose.yml -f "compose.$PROVIDER.yml" up --build -d --wait --wait-timeout 90
+          python3 -m pip install httpx==0.29.0
+          if [[ "$PROVIDER" == gigachat ]]; then port=3002; else port=3001; fi
+          args=(--suite "$SUITE")
+          if [[ "$SUITE" == smoke ]]; then args=(--suite development --case slang-001 --require-live-success); fi
+          python3 -m evaluation.run --mode live --url "http://127.0.0.1:$port/api" --max-calls "$LIMIT" "${args[@]}" --output evaluation/results/ci-live
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: motiv-live-evaluation
+          path: team-kit/evaluation/results/ci-live/
       - name: Остановить тестовый стенд
         if: always()
         shell: bash

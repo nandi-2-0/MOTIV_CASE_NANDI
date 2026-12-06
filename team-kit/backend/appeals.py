@@ -279,7 +279,7 @@ class AppealStore:
             row = db.scalars(
                 select(AppealRow)
                 .where(AppealRow.msisdn == msisdn, AppealRow.status == "open")
-                .order_by(AppealRow.updated_at.desc())
+                .order_by(func.rtrim(AppealRow.updated_at, "Z").desc())
                 .limit(1)
             ).first()
             appeal = None
@@ -333,7 +333,7 @@ class AppealStore:
             ids = list(db.scalars(
                 select(AppealRow.id)
                 .where(AppealRow.msisdn == msisdn)
-                .order_by(AppealRow.updated_at.asc())
+                .order_by(func.rtrim(AppealRow.updated_at, "Z").asc())
             ).all())
             while len(ids) > MAX_APPEALS_PER_SUBSCRIBER:
                 old_id = ids.pop(0)
@@ -352,7 +352,7 @@ class AppealStore:
             row = db.scalars(
                 select(AppealRow)
                 .where(AppealRow.msisdn == msisdn, AppealRow.status == "open")
-                .order_by(AppealRow.updated_at.desc())
+                .order_by(func.rtrim(AppealRow.updated_at, "Z").desc())
                 .limit(1)
             ).first()
             if row is None:
@@ -491,7 +491,8 @@ class AppealStore:
             rows = db.scalars(
                 select(AppealRow)
                 .where(AppealRow.msisdn == msisdn)
-                .order_by(AppealRow.updated_at.desc())
+                # Legacy rows end at whole seconds; compare the datetime prefix before the Z.
+                .order_by(func.rtrim(AppealRow.updated_at, "Z").desc())
             ).all()
             return [_row_to_appeal(row).summary() for row in rows]
 

@@ -11,8 +11,9 @@ from urllib.parse import quote, urlsplit
 import httpx
 from fastapi import FastAPI, Request
 
+from .billing import parse_profile
 from .chat_diagnostics import record
-from .demo import SESSION_TOKEN, Session, Sessions, error
+from .demo import CheckIn, ConfirmIn, Proposal, SESSION_TOKEN, Session, Sessions, error
 from .security import contains_secret, security_text
 from .support_continuity import HotspotFacts
 
@@ -66,8 +67,11 @@ class OfficialStand(Sessions):
 
     def proposal(self, session, service, action):
         key = secrets.token_urlsafe(24)
-        session.proposals = {k: v for k, v in session.proposals.items() if v[2] > monotonic()}
-        session.proposals[key] = (service, action, monotonic() + 600)
+        now = monotonic()
+        session.proposals = {k: v for k, v in session.proposals.items() if v.expires > now}
+        if len(session.proposals) >= 100:
+            session.proposals.pop(next(iter(session.proposals)))
+        session.proposals[key] = Proposal(service, action, now + 600)
         return key
 
     @classmethod
@@ -270,35 +274,46 @@ def install_official(app: FastAPI, stand: OfficialStand):
             return error(exc.status, exc.code, str(exc))
 
     @app.post("/services/check")
-    async def check_service(request: Request):
+    async def check_service(request: Request, body: CheckIn):
         session = stand.session(request.headers.get("authorization"))
         if session is None:
             return error(401, 10121, "Требуется вход.")
-        body = await request.json()
-        service_id, action = body.get("service_id"), body.get("action")
-        if type(service_id) is not int or action not in {"activate", "deactivate"}:
-            return error(400, 10200, "Укажите услугу и действие.")
-        proposal_id = body.get("proposal_id")
-        if proposal_id:
-            proposal = session.proposals.get(proposal_id)
-            if not proposal or proposal[:2] != (service_id, action) or proposal[2] <= monotonic():
-                return error(403, 10200, "Запросите предложение услуги заново.")
+        service_id, action = body.service_id, body.action
+        proposal = session.proposals.get(body.proposal_id)
+        if (not proposal or proposal.service.id != service_id or proposal.action != action
+                or proposal.expires <= monotonic()):
+            return error(403, 10200, "Запросите предложение услуги заново.")
+        revision = session.revision
+        raw = await read(request, "/profile")
+        if not isinstance(raw, dict):
+            return raw
+        if session.revision != revision or proposal.expires <= monotonic():
+            return error(403, 10200, "Запросите предложение услуги заново.")
+        profile = parse_profile(raw)
+        service = profile.services.get(service_id)
+        if service != proposal.service or not service.allows(action):
+            return error(409, 10203, "Условия изменились. Запросите услугу в чате заново.")
+        if session.proposals.pop(body.proposal_id, None) is not proposal:
+            return error(403, 10200, "Запросите предложение услуги заново.")
         result = await perform(request, "/services/check", {"service_id": service_id, "action": action})
         if isinstance(result, dict) and isinstance(result.get("query_id"), str):
-            session.queries[result["query_id"]] = (service_id, action, monotonic() + 300)
+            ttl = result.get("code_expired_time")
+            ttl = min(ttl, 300) if type(ttl) is int else 300
+            now = monotonic()
+            session.queries = {key: query for key, query in session.queries.items() if query[2] > now}
+            session.queries[result["query_id"]] = (service_id, action, now + ttl)
         return result
 
     @app.post("/services/confirm")
-    async def confirm_service(request: Request):
+    async def confirm_service(request: Request, body: ConfirmIn):
         session = stand.session(request.headers.get("authorization"))
         if session is None:
             return error(401, 10121, "Требуется вход.")
-        body = await request.json()
-        query_id, code = body.get("query_id"), body.get("verify_code")
-        query = session.queries.get(query_id) if isinstance(query_id, str) else None
+        query_id, code = body.query_id, body.verify_code
+        query = session.queries.get(query_id)
         if not query or query[2] <= monotonic():
             return error(404, 10210, "Запрос услуги не найден или истёк.")
-        if not isinstance(code, str) or not re.fullmatch(r"\d{6}", code):
+        if not re.fullmatch(r"[0-9]{6}", code):
             return error(400, 10213, "Введите шестизначный код.")
         result = await perform(request, "/services/confirm", {"query_id": query_id, "verify_code": code})
         if isinstance(result, dict) and result.get("ok"):

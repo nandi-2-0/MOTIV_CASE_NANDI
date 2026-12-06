@@ -184,7 +184,7 @@ export const searchKb = (q, limit = 5, opts = {}) =>
   call('/kb/search', { query: { q, limit: READ_ONLY ? Math.min(limit, 5) : limit }, signal: opts.signal });
 export const checkService = (serviceId, action, proposalId) =>
   call('/services/check', { method: 'POST', body: { service_id: serviceId, action,
-    ...(DEMO ? { proposal_id: proposalId } : {}) } });
+    ...(proposalId ? { proposal_id: proposalId } : {}) } });
 export const confirmService = (queryId, code) =>
   call('/services/confirm', { method: 'POST', body: { query_id: queryId, verify_code: code } });
 export const handoff = (payload) => call('/handoff', { method: 'POST', body: payload });

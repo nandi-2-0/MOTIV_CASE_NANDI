@@ -48,6 +48,7 @@ class ModelCall:
     simulated: bool = True
     price: float | None = None
     validation_error: str | None = None
+    usage: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class ProviderReply:
     output_tokens: int
     error: str | None = None
     simulated: bool = False
+    usage: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -1073,6 +1075,7 @@ class ModelRouter:
         output_tokens = 0
         error = None
         validation_error = None
+        usage = None
         simulated = True
         input_tokens = _estimated_tokens(json.dumps(args, ensure_ascii=False))
         try:
@@ -1090,6 +1093,7 @@ class ModelRouter:
                 reply = payload
                 name, simulated = reply.provider, reply.simulated
                 input_tokens, output_tokens = reply.input_tokens, reply.output_tokens
+                usage = reply.usage
                 payload, error = reply.payload, reply.error
             else:
                 output_tokens = _estimated_tokens(json.dumps(payload, ensure_ascii=False))
@@ -1102,7 +1106,7 @@ class ModelRouter:
                     validation_error = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         call = ModelCall(
             name, task, input_tokens, output_tokens,
-            (perf_counter() - start) * 1000, error, simulated, validation_error=validation_error,
+            (perf_counter() - start) * 1000, error, simulated, validation_error=validation_error, usage=usage,
         )
         record("model_result", provider=name, task=task, simulated=simulated,
                status=error or "ok", validation_error=validation_error,
@@ -1329,14 +1333,18 @@ class ModelRouter:
                 lambda result: _validate_composition(result, keys), deadline=deadline, method=compose,
             )
             if payload is None:
+                record("model_fallback", reason="composition_failed")
                 return Synthesis(facts, "fallback", (call,))
             verified = dict(zip(keys, facts, strict=True))
             return Synthesis(tuple(verified.get(line, line) for line in payload["answer"].splitlines()),
                              "strong", (call,))
+        if not hasattr(self.strong, "synthesize"):
+            return Synthesis(facts, "template", ())
         payload, call = await self._invoke(
             self.strong, "strong", "synthesize", (message, facts),
             lambda result: _validate_order(result, facts), deadline=deadline,
         )
         if payload is None:
+            record("model_fallback", reason="synthesis_failed")
             return Synthesis(facts, "fallback", (call,))
         return Synthesis(tuple(facts[index] for index in payload["fact_order"]), "strong", (call,))

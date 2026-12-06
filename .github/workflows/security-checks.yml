@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'team-kit/**'
+      - 'compose.yml'
       - '.github/workflows/security-checks.yml'
       - '.github/scripts/security_delta.py'
   workflow_dispatch:
@@ -21,6 +22,8 @@ jobs:
     name: Сборка, тесты и готовность демо
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      MOTIV_BUILD_SHA: ${{ github.sha }}
     defaults:
       run:
         working-directory: team-kit
@@ -38,18 +41,33 @@ jobs:
         run: |
           docker compose run --rm --no-deps -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s backend/tests -q
           docker compose run --rm --no-deps -e MOTIV_DATABASE_URL= -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s tests -q
-          docker compose run --rm --no-deps -e MOTIV_DATABASE_URL= -v "$PWD:/work:ro" -w /work agent python -B evaluate.py
+          docker compose run --rm --no-deps -e MOTIV_DATABASE_URL= -v "$PWD:/work:ro" -w /work agent python -B -m unittest discover -s evaluation/tests -q
           node --test app/tests/stand-session.test.cjs
-      - name: Проверить готовность демо
+      - name: Проверить React
+        working-directory: team-kit/app
+        env:
+          CI: "true"
         run: |
-          docker compose up -d --no-build
-          if ! health=$(curl --fail --silent --show-error --retry 10 --retry-all-errors \
-            --retry-delay 1 --retry-max-time 30 --max-time 3 http://127.0.0.1:3000/api/health); then
-            docker compose ps --all
-            docker compose logs --tail 50 app agent
-            exit 1
-          fi
-          python3 -c 'import json, sys; data = json.loads(sys.argv[1]); sys.exit(data.get("ok") is not True or data.get("demo") is not True)' "$health"
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/react-scripts test --watchAll=false --runInBand
+      - name: Проверить SSE и пользовательский сценарий
+        run: |
+          python3 -m pip install httpx==0.29.0
+          export MOTIV_EVALUATION=1 MOTIV_DIAGNOSTICS_TOKEN="$(openssl rand -hex 32)"
+          echo "::add-mask::$MOTIV_DIAGNOSTICS_TOKEN"
+          docker compose up -d --no-build --wait --wait-timeout 90
+          python3 -m evaluation.run --mode offline --suite quick --url http://127.0.0.1:3000/api --output evaluation/results/ci
+          python3 -m evaluation.smoke --checkpoint "$RUNNER_TEMP/appeal.json"
+          docker compose restart db
+          docker compose up -d --wait --wait-timeout 60 db
+          docker compose restart agent
+          docker compose up -d --no-build --wait --wait-timeout 90
+          python3 -m evaluation.smoke --checkpoint "$RUNNER_TEMP/appeal.json" --after-restart
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: motiv-offline-evaluation
+          path: team-kit/evaluation/results/ci/
       - name: Остановить демо
         if: always()
         run: docker compose down
@@ -153,6 +171,7 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: team-kit
         run: |
+          docker compose -f ../compose.yml config --quiet
           docker compose -f docker-compose.yml config --quiet
           docker compose -f docker-compose.prod.yml config --quiet
           docker compose -f docker-compose.yml -f compose.deepseek.yml config --quiet

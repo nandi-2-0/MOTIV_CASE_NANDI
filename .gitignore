@@ -1,3 +1,23 @@
-
-# Локальные правила Cursor — не в общий репозиторий
+node_modules/
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+.secrets/
+.vscode/
+.idea/
 .cursor/
+graphify-out/
+**/evaluation/results/
+*.log
+*.dump
+*.sqlite3
