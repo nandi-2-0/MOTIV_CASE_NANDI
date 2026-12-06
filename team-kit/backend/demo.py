@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from .billing import Operation, Service, kopecks, parse_profile, rub
+from .evaluation_trace import stand_call
 from .fixtures import DEMO_PASSWORD, fixture_profiles
 from .security import SESSION_TOKEN, security_text
 from .support_continuity import HotspotFacts
@@ -107,9 +108,26 @@ class Sessions:
 
 
 class DemoStand(Sessions):
-    def __init__(self):
+    def __init__(self, *, evaluation=False):
         super().__init__()
         self.seed = fixture_profiles(local_date())
+        if evaluation:
+            fixture = deepcopy(self.seed["9000000011"])
+            day = (local_date() - timedelta(days=2)).isoformat()
+            operations = [
+                {"date": day, "title": title, "type": category, "price": amount}
+                for title, category, amount in (
+                    ("Разовый звонок", "call", 187),
+                    ("Пакет сообщений", "sms", 187),
+                    ("Пакет минут", "fee", 369),
+                )
+            ]
+            fixture["billing"]["payment"] = [{"date": day, "sum": 187}]
+            for number, rows in (("9000000014", operations), ("9000000015", operations[::2])):
+                profile = deepcopy(fixture)
+                profile["owner"]["msisdn"] = number
+                profile["detalization"]["operations"] = rows
+                self.seed[number] = profile
         self.profiles = deepcopy(self.seed)
         self.refresh = {}
         self.journal = []
@@ -118,6 +136,7 @@ class DemoStand(Sessions):
         self.tickets = {}
 
     def log(self, method, path, session=None):
+        stand_call(method, path, session.number if session else None)
         self.journal.append({"method": method, "path": path})
         if len(self.journal) > 4096:
             del self.journal[:1024]

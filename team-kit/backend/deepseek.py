@@ -126,7 +126,9 @@ class DeepSeekTrial(OfflineStrong):
             result = response.json()
             usage = result["usage"]
             input_tokens, output_tokens = usage["prompt_tokens"], usage["completion_tokens"]
-            if not all(type(count) is int and count >= 0 for count in (input_tokens, output_tokens)):
+            cached = usage.get("prompt_cache_hit_tokens")
+            if (not all(type(count) is int and count >= 0 for count in (input_tokens, output_tokens))
+                    or cached is not None and (type(cached) is not int or not 0 <= cached <= input_tokens)):
                 raise ValueError("Invalid usage")
         except (ValueError, KeyError, TypeError):
             return self.failure("invalid_usage")
@@ -138,10 +140,10 @@ class DeepSeekTrial(OfflineStrong):
                 raise ValueError("Incomplete output")
             payload = json.loads(choice["message"]["content"])
         except (ValueError, KeyError, TypeError, IndexError):
-            return self.failure("invalid_output", input_tokens, output_tokens)
+            return self.failure("invalid_output", input_tokens, output_tokens, usage)
         self.last_error = None
-        return ProviderReply(payload, MODEL, input_tokens, output_tokens)
+        return ProviderReply(payload, MODEL, input_tokens, output_tokens, usage=usage)
 
-    def failure(self, code, input_tokens=0, output_tokens=0):
+    def failure(self, code, input_tokens=0, output_tokens=0, usage=None):
         self.last_error = code
-        return ProviderReply(None, MODEL, input_tokens, output_tokens, code)
+        return ProviderReply(None, MODEL, input_tokens, output_tokens, code, usage=usage)

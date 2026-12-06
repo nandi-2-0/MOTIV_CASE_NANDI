@@ -17,7 +17,7 @@ coverage/
 .idea/
 .cursor/
 graphify-out/
-evaluation/results/
+**/evaluation/results/
 *.log
 *.dump
 *.sqlite3

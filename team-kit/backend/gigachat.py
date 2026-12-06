@@ -13,6 +13,7 @@ import certifi
 import httpx
 
 from .deepseek import INPUT_LIMIT, OUTPUT_LIMIT
+from .chat_diagnostics import record
 from .models import INTENTS, OfflineStrong, ProviderReply
 from .security import SubscriberModelBudget
 
@@ -64,13 +65,16 @@ class GigaChatTrial(OfflineStrong):
         self.token = None
         self.expires = 0
         self.attempted = self.completed = self.input_tokens = self.cached_input_tokens = self.output_tokens = 0
+        self.call_limit = int(os.getenv("MOTIV_GIGACHAT_CALL_LIMIT", CALL_LIMIT))
+        if self.call_limit <= 0:
+            raise ValueError("Недопустимый лимит GigaChat")
         self.last_error = None
         self.subscriber_budget = SubscriberModelBudget(SUBSCRIBER_CALL_LIMIT)
 
     def status(self):
         return {
-            "model": MODEL, "call_limit": CALL_LIMIT, "attempted": self.attempted,
-            "remaining": CALL_LIMIT - self.attempted, "completed": self.completed,
+            "model": MODEL, "call_limit": self.call_limit, "attempted": self.attempted,
+            "remaining": self.call_limit - self.attempted, "completed": self.completed,
             "input_tokens": self.input_tokens, "cached_input_tokens": self.cached_input_tokens,
             "output_tokens": self.output_tokens,
             "last_error": self.last_error,
@@ -96,7 +100,7 @@ class GigaChatTrial(OfflineStrong):
         if len(SYSTEM.encode()) + len(content.encode()) + 64 > INPUT_LIMIT:
             return ProviderReply(None, MODEL, 0, 0, "input_limit", simulated=True)
         async with self.lock:
-            if self.attempted >= CALL_LIMIT:
+            if self.attempted >= self.call_limit:
                 return ProviderReply(None, MODEL, 0, 0, "call_limit", simulated=True)
             if not self.subscriber_budget.reserve():
                 return ProviderReply(None, MODEL, 0, 0, "subscriber_call_limit", simulated=True)
@@ -109,6 +113,7 @@ class GigaChatTrial(OfflineStrong):
                 ) as client:
                     token = await self.authorize(client)
                     stage = "chat"
+                    record("provider_request", provider=MODEL, transport="mock" if self.transport else "network")
                     response = await client.post(CHAT_URL, headers={
                         "Authorization": f"Bearer {token}", "Accept": "application/json",
                     }, json={
@@ -150,10 +155,10 @@ class GigaChatTrial(OfflineStrong):
                 fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", output, re.I | re.S)
                 payload = json.loads(fenced[1] if fenced else output)
             except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-                return self.failure("invalid_output", input_tokens, output_tokens)
+                return self.failure("invalid_output", input_tokens, output_tokens, usage)
             self.last_error = None
-            return ProviderReply(payload, MODEL, input_tokens, output_tokens)
+            return ProviderReply(payload, MODEL, input_tokens, output_tokens, usage=usage)
 
-    def failure(self, code, input_tokens=0, output_tokens=0):
+    def failure(self, code, input_tokens=0, output_tokens=0, usage=None):
         self.last_error = code
-        return ProviderReply(None, MODEL, input_tokens, output_tokens, code)
+        return ProviderReply(None, MODEL, input_tokens, output_tokens, code, usage=usage)
