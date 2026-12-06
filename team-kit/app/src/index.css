@@ -591,6 +591,41 @@ button { font-family: inherit; }
 .kv-row span { color: var(--muted); }
 .kv-row b { color: #fff; text-align: right; }
 
+.support-call-backdrop {
+  position: absolute; inset: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px 20px;
+  background: rgba(0, 0, 0, 0.55);
+}
+.support-call-modal {
+  width: 100%; max-width: 320px;
+  padding: 18px 16px 14px;
+  border-radius: 16px;
+  border: 1px solid rgba(243, 112, 33, 0.22);
+  background: linear-gradient(165deg, #2a1c14 0%, #161616 48%, #121212 100%);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+.support-call-tt {
+  font-size: 16px; font-weight: 700; color: #fff;
+  margin-bottom: 12px;
+}
+.support-call-lines {
+  display: flex; flex-direction: column; gap: 10px;
+  font-size: 14px; line-height: 1.45; color: #e4e4e4;
+}
+.support-call-lines p { margin: 0; }
+.support-call-lines a {
+  color: var(--orange); font-weight: 600; text-decoration: none;
+}
+.support-call-lines a:hover { text-decoration: underline; }
+.support-call-close {
+  margin-top: 16px; width: 100%;
+  padding: 11px 14px; border: 1px solid var(--line); border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04); color: #ddd;
+  font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
+}
+.support-call-close:hover { background: rgba(255, 255, 255, 0.07); color: #fff; }
+
 .sheet-backdrop { position: absolute; inset: 0; background: rgba(0,0,0,.55); display: flex; align-items: flex-end; z-index: 10; }
 .sheet { width: 100%; background: var(--card); border-radius: 20px 20px 0 0; padding: 20px 16px 22px; display: flex; flex-direction: column; gap: 10px; }
 .sheet-tt { font-size: 17px; font-weight: 700; margin-bottom: 4px; }
