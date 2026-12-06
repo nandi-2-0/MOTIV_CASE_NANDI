@@ -169,6 +169,24 @@ button { font-family: inherit; }
   50% { box-shadow: 0 0 0 3px var(--orange), 0 0 22px rgba(243, 112, 33, .5); }
 }
 
+.tariff-list, .expenses-list { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+.tariff-row, .expenses-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  background: var(--inner); border-radius: 12px; padding: 12px 14px;
+}
+.tariff-row-tt, .expenses-row-tt { font-size: 14px; font-weight: 600; color: #fff; }
+.tariff-row-sub, .expenses-row-sub { margin-top: 3px; font-size: 12px; color: var(--muted); }
+.tariff-row-badge {
+  flex: 0 0 auto; padding: 5px 10px; border-radius: 999px;
+  background: rgba(33, 160, 56, 0.16); color: #6dce7a;
+  font-size: 12px; font-weight: 600;
+}
+.expenses-label { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+.expenses-side { text-align: right; }
+.expenses-in { font-size: 18px; font-weight: 700; color: #6dce7a; }
+.expenses-row-sum { flex: 0 0 auto; font-size: 14px; font-weight: 700; color: #fff; white-space: nowrap; }
+.expenses-row-sum.is-in { color: #6dce7a; }
+
 .duo { display: flex; gap: 12px; margin: 12px 16px 18px; }
 .duo .mini { flex: 1; margin: 0; display: flex; gap: 10px; align-items: flex-start; }
 .mini-ic { font-size: 24px; line-height: 1.2; }

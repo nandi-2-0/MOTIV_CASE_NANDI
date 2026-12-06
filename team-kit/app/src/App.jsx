@@ -4,6 +4,8 @@ import TabBar from './components/TabBar';
 import AccountMenu from './components/AccountMenu';
 import TopUpSheet from './components/TopUpSheet';
 import HomeScreen from './screens/HomeScreen';
+import TariffScreen from './screens/TariffScreen';
+import ExpensesScreen from './screens/ExpensesScreen';
 import SupportScreen from './screens/SupportScreen';
 import AppealsScreen, { EMPTY_APPEAL_SEARCH } from './screens/AppealsScreen';
 import AppealDetail from './screens/AppealDetail';
@@ -139,6 +141,20 @@ export default function App() {
                 onTopUp={READ_ONLY ? undefined : () => setTopUp(true)} />
               {profileError && <button type="button" className="btn-fill" onClick={loadProfile}>Повторить попытку</button>}
               <TabBar active="home" onNavigate={setScreen} />
+            </>
+          )}
+          {authed && screen === 'tariff' && (
+            <>
+              <TariffScreen profile={profile} error={profileError} />
+              {profileError && <button type="button" className="btn-fill" onClick={loadProfile}>Повторить попытку</button>}
+              <TabBar active="tariff" onNavigate={setScreen} />
+            </>
+          )}
+          {authed && screen === 'expenses' && (
+            <>
+              <ExpensesScreen profile={profile} error={profileError} />
+              {profileError && <button type="button" className="btn-fill" onClick={loadProfile}>Повторить попытку</button>}
+              <TabBar active="expenses" onNavigate={setScreen} />
             </>
           )}
           {authed && screen === 'support' && (
