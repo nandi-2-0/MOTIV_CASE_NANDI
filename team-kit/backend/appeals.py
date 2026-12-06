@@ -43,7 +43,7 @@ MAX_TITLE_LEN = 120
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _preview(text: str, limit: int = MAX_TITLE_LEN) -> str:
