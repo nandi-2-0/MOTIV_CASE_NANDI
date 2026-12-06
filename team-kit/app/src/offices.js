@@ -108,6 +108,8 @@ export function phoneHref(phone) {
   return digits ? `tel:${digits}` : '';
 }
 
-export function routeHref(office) {
-  return `https://yandex.ru/maps/?rtext=~${office.lat},${office.lon}&rtt=auto`;
+export function routeHref(office, from) {
+  const destination = `${office.lat},${office.lon}`;
+  const origin = from ? `${from.lat},${from.lon}~` : '~';
+  return `https://yandex.ru/maps/?rtext=${origin}${destination}&rtt=auto`;
 }

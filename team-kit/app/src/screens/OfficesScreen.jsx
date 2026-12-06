@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { MapContainer, Marker, TileLayer, useMap } from 'react-leaflet';
 import L from 'leaflet';
-import { FiArrowLeft, FiChevronDown, FiCrosshair, FiNavigation, FiPhone, FiSearch, FiX } from 'react-icons/fi';
+import { FiArrowLeft, FiChevronDown, FiCrosshair, FiMapPin, FiNavigation, FiPhone, FiSearch, FiX } from 'react-icons/fi';
 import 'leaflet/dist/leaflet.css';
 import {
   DEFAULT_CITY,
@@ -20,6 +20,14 @@ import {
 
 const EKATERINBURG = [56.8389, 60.6057];
 const PREVIEW = 3;
+const GEO_OFF = 'Геолокация выключена. Включите её в браузере или на телефоне, чтобы увидеть себя и ближайший офис.';
+
+function readGeoPermission() {
+  if (!navigator.permissions?.query) return Promise.resolve('unknown');
+  return navigator.permissions.query({ name: 'geolocation' })
+    .then((status) => status.state)
+    .catch(() => 'unknown');
+}
 
 function pinIcon(active) {
   return L.divIcon({
@@ -37,7 +45,7 @@ const userIcon = L.divIcon({
   iconAnchor: [8, 8],
 });
 
-function MapView({ offices, selected, user, onSelect }) {
+function MapView({ offices, selected, user, meTick, onSelect }) {
   const map = useMap();
   const boundsKey = offices.map((office) => office.id).join(',');
 
@@ -61,11 +69,17 @@ function MapView({ offices, selected, user, onSelect }) {
     map.flyTo([selected.lat, selected.lon], Math.max(map.getZoom(), 15), { duration: 0.4 });
   }, [map, selected]);
 
+  useEffect(() => {
+    if (!meTick || !user) return;
+    map.flyTo([user.lat, user.lon], 15, { duration: 0.45 });
+  }, [map, meTick, user]);
+
   return (
     <>
       <TileLayer
         attribution='&copy; OpenStreetMap'
         url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+        referrerPolicy="strict-origin-when-cross-origin"
       />
       {user && <Marker position={[user.lat, user.lon]} icon={userIcon} title="Вы здесь" />}
       {offices.map((office) => (
@@ -100,7 +114,15 @@ export default function OfficesScreen({ onBack }) {
   const [selectedId, setSelectedId] = useState(null);
   const [limit, setLimit] = useState(PREVIEW);
   const [user, setUser] = useState(null);
+  const [meTick, setMeTick] = useState(0);
   const [geoError, setGeoError] = useState('');
+  const [locating, setLocating] = useState(false);
+
+  useEffect(() => {
+    if (!geoError) return undefined;
+    const timer = setTimeout(() => setGeoError(''), 3000);
+    return () => clearTimeout(timer);
+  }, [geoError]);
   const now = useMemo(() => new Date(), []);
 
   const needle = normalizeText(query);
@@ -151,34 +173,58 @@ export default function OfficesScreen({ onBack }) {
   useEffect(() => {
     if (!navigator.geolocation) return undefined;
     let cancelled = false;
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        if (cancelled) return;
-        applyPosition(
-          { lat: position.coords.latitude, lon: position.coords.longitude },
-          false,
-        );
-      },
-      () => {},
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 },
-    );
+    readGeoPermission().then((permission) => {
+      if (cancelled || permission === 'denied') return;
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          if (cancelled) return;
+          const here = { lat: position.coords.latitude, lon: position.coords.longitude };
+          applyPosition(here, false);
+          setMeTick((value) => value + 1);
+        },
+        () => {},
+        { enableHighAccuracy: false, timeout: 3000, maximumAge: 60000 },
+      );
+    });
     return () => { cancelled = true; };
   }, []);
 
-  const locate = () => {
+  const askPosition = (onHere) => {
     if (!navigator.geolocation) {
-      setGeoError('Геолокация недоступна');
+      setGeoError(GEO_OFF);
       return;
     }
-    setGeoError('');
-    navigator.geolocation.getCurrentPosition(
-      (position) => applyPosition(
-        { lat: position.coords.latitude, lon: position.coords.longitude },
-        true,
-      ),
-      () => setGeoError('Не удалось определить место'),
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 },
-    );
+    readGeoPermission().then((permission) => {
+      if (permission === 'denied') {
+        setLocating(false);
+        setGeoError(GEO_OFF);
+        return;
+      }
+      setLocating(true);
+      setGeoError('');
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          setLocating(false);
+          onHere({ lat: position.coords.latitude, lon: position.coords.longitude });
+        },
+        () => {
+          setLocating(false);
+          setGeoError(GEO_OFF);
+        },
+        { enableHighAccuracy: false, timeout: 3000, maximumAge: 60000 },
+      );
+    });
+  };
+
+  const showMe = () => {
+    askPosition((here) => {
+      applyPosition(here, false);
+      setMeTick((value) => value + 1);
+    });
+  };
+
+  const showNearest = () => {
+    askPosition((here) => applyPosition(here, true));
   };
 
   return (
@@ -188,9 +234,6 @@ export default function OfficesScreen({ onBack }) {
           <FiArrowLeft size={22} strokeWidth={1.8} aria-hidden="true" />
         </button>
         <div className="topbar-title">Офисы</div>
-        <button type="button" className="offices-locate" onClick={locate} aria-label="Ближайший офис">
-          <FiCrosshair size={18} />
-        </button>
       </div>
 
       <div className="offices-city-row">
@@ -204,7 +247,8 @@ export default function OfficesScreen({ onBack }) {
           aria-pressed={openOnly}
           onClick={() => { setOpenOnly((value) => !value); setSelectedId(null); setLimit(PREVIEW); }}
         >
-          Открытые
+          <span className="offices-switch" aria-hidden="true" />
+          Сейчас открыты
         </button>
       </div>
 
@@ -227,12 +271,22 @@ export default function OfficesScreen({ onBack }) {
 
       <div className="offices-map">
         <MapContainer center={EKATERINBURG} zoom={12} zoomControl={false} className="offices-leaflet">
-          <MapView offices={matched} selected={selected} user={user} onSelect={setSelectedId} />
+          <MapView offices={matched} selected={selected} user={user} meTick={meTick} onSelect={setSelectedId} />
         </MapContainer>
+        <div className="offices-map-actions">
+          {geoError && <div className="offices-geo-banner" role="status">{geoError}</div>}
+          <button type="button" className="offices-me" onClick={showNearest} disabled={locating}>
+            <FiMapPin size={16} aria-hidden="true" />
+            Ближайший
+          </button>
+          <button type="button" className="offices-me" onClick={showMe} disabled={locating}>
+            <FiCrosshair size={16} aria-hidden="true" />
+            Где я
+          </button>
+        </div>
       </div>
 
       <div className="offices-sheet">
-        {geoError && <div className="offices-note">{geoError}</div>}
         {selected && (
           <OfficeDetail office={selected} user={user} now={now} onClose={() => setSelectedId(null)} />
         )}
@@ -331,7 +385,7 @@ function OfficeDetail({ office, user, now, onClose }) {
           <FiPhone size={16} aria-hidden="true" />
           Позвонить
         </a>
-        <a className="office-action" href={routeHref(office)} target="_blank" rel="noreferrer">
+        <a className="office-action" href={routeHref(office, user)} target="_blank" rel="noreferrer">
           <FiNavigation size={16} aria-hidden="true" />
           Маршрут
         </a>
