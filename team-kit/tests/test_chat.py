@@ -52,14 +52,75 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(set(questions)), len(questions))
 
         events = await self.post_chat(headers, "Какие услуги подключены к моему номеру?")
-        self.assertIn("Уточните название услуги", events[-1]["text"])
-        self.assertTrue(events[-1]["followups"])
-        self.assertTrue(all(question.startswith("Сколько стоит услуга «")
-                            for question in events[-1]["followups"]))
+        self.assertIn("Подключено по данным профиля", events[1]["text"])
+        self.assertIn("Мобильный интернет", events[1]["text"])
+        self.assertNotIn("Пакет 3 ГБ", events[1]["text"])
+        self.assertFalse(events[1].get("buttons"))
 
         events = await self.post_chat(headers, "Позовите оператора")
         self.assertTrue(any(event["type"] == "handoff" for event in events))
         self.assertFalse(any("followups" in event for event in events))
+
+    async def test_suggested_questions_execute_as_chat_turns(self):
+        seeds = (
+            (1, "Какой у меня тариф?"), (1, "Какой у меня баланс?"),
+            (3, "Хватит ли денег на абонплату?"), (4, "Не работает интернет"),
+            (4, "Сколько стоит пакет 3 ГБ?"), (8, "Сколько осталось интернета?"),
+            (8, "Как работает роуминг?"), (8, "Как настроить режим модема?"),
+            (8, "Как настроить APN?"), (11, "За что вчера сняли 49,90 ₽ за музыку?"),
+        )
+        expected_text = {
+            "Какие были последние пополнения?": "500,00 ₽",
+            "Какие услуги мне доступны?": "Роуминг",
+            "Как настроить интернет в роуминге?": "inet.ycc.ru",
+        }
+        seen = set()
+        for profile, seed in seeds:
+            headers = await login(self.client, f"90000000{profile:02}")
+            seeded = await self.post_chat(headers, seed)
+            for question in seeded[-1].get("followups", []):
+                if question in seen:
+                    continue
+                with self.subTest(seed=seed, question=question):
+                    events = await self.post_chat(headers, question)
+                    trace = self.app.state.metrics[-1]
+                    self.assertEqual(set(trace["outcomes"]), {"self"})
+                    if question in expected_text:
+                        answer = " ".join(event.get("text", "") for event in events)
+                        self.assertIn(expected_text[question], answer)
+                    self.assertTrue(any(event["type"] in {"message", "card"} for event in events))
+                seen.add(question)
+        self.assertLessEqual(set(expected_text), seen)
+        self.assertFalse(any(row["path"].startswith(("/services/", "/payment/")) for row in self.journal))
+
+    async def test_payment_confirmation_keeps_filters_during_clarification(self):
+        headers = await login(self.client, "9000000008")
+        for prompt, expected in (
+            ("Проверь, зачислился ли перевод?", "На какую сумму"),
+            ("500", "В какой день"),
+            ("Сегодня", "в доступной истории нет пополнения на эту сумму"),
+        ):
+            events = await self.post_chat(headers, prompt)
+            self.assertIn(expected, events[1].get("text", ""))
+        events = await self.post_chat(headers, "Какие новые платежи поступили?")
+        self.assertIn("500,00 ₽", events[1].get("text", ""))
+        self.assertNotIn("На какую сумму", events[1].get("text", ""))
+
+    async def test_request_for_a_person_reuses_relevant_facts_and_waits_for_confirmation(self):
+        headers = await login(self.client, "9000000002")
+        await self.post_chat(headers, "Какой у меня баланс?")
+        await self.post_chat(headers, "Почему не работает интернет?")
+
+        for prompt in ("Если не получится, давайте с оператором", "Пока не давайте с оператором"):
+            events = await self.post_chat(headers, prompt)
+            self.assertFalse(any(event["type"] == "handoff" for event in events))
+
+        events = await self.post_chat(headers, "А по деньгам давайте с оператором")
+        handoff, = [event for event in events if event["type"] == "handoff"]
+        self.assertEqual(handoff["question"], "А по деньгам давайте с оператором")
+        self.assertIn("244,65 ₽", handoff["summary"])
+        self.assertNotIn("охлаждение", handoff["summary"])
+        self.assertFalse(any(row["path"] == "/handoff" for row in self.journal))
 
     async def test_invalid_token_is_rejected(self):
         before = len(self.journal)
@@ -430,6 +491,31 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("133.54", [str(amount) for amount in output_money(events)])
                     self.assertNotIn("999,99", json.dumps(events, ensure_ascii=False))
                     self.assertTrue(any(call.get("error") for call in app.state.metrics[-1]["calls"]))
+
+    async def test_failed_fee_topup_uses_diagnostic_amount_in_followups(self):
+        headers = await login(self.client, "9000000003")
+        for prompt in ("Если внесу всю абонплату, это лишнее?", "Назовите только итоговую сумму"):
+            events = await self.post_chat(headers, prompt)
+            answer = " ".join(event.get("text", "") for event in events)
+            self.assertIn("193,02 ₽", answer)
+            self.assertNotIn("193,01 ₽", answer)
+
+    async def test_followup_about_specific_diagnosed_service_keeps_its_identity(self):
+        headers = await login(self.client, "9000000006")
+        events = await self.post_chat(headers, "Почему не работает мобильный интернет?")
+        offers = [button for event in events for button in event.get("buttons", ()) if button["kind"] == "service"]
+        self.assertEqual([button["service_id"] for button in offers], [1244])
+
+        events = await self.post_chat(headers, "Саму услугу подключить платно?")
+        answer = " ".join(event.get("text", "") for event in events)
+        self.assertIn("«Мобильный интернет»", answer)
+        self.assertNotIn("«Доступный интернет»", answer)
+        self.assertFalse(any(event.get("buttons") for event in events))
+
+        events = await self.post_chat(headers, "Тогда хочу подключить эту услугу")
+        offers = [button for event in events for button in event.get("buttons", ()) if button["kind"] == "service"]
+        self.assertEqual([button["service_id"] for button in offers], [1244])
+        self.assertFalse(any(row["path"].startswith("/services/") for row in self.app.state.demo.journal))
 
     async def test_malformed_synthesis_keeps_all_verified_charge_facts(self):
         from backend.models import OfflineStrong

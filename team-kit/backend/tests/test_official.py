@@ -335,7 +335,7 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         )
         async with httpx.AsyncClient(base_url="http://client", transport=httpx.ASGITransport(app=app)) as client:
             headers = await login(client, "9000000001")
-            for error in ("network_error", "timeout", "http_429", "invalid_output"):
+            for error in ("network_error", "timeout", "http_429", "invalid_json"):
                 with self.subTest(error=error):
                     requests = []
                     start = len(self.requests)
@@ -457,6 +457,55 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(event["rows"], [{"label": "Баланс", "value": balance}])
                         self.assertEqual(self.requests[start:], [("GET", "/profile")])
                         self.assertFalse(any(button["kind"] == "service" for button in event.get("buttons", [])))
+
+    async def test_incoming_history_filters_are_optional_and_do_not_create_actions(self):
+        account = "9000000004"
+        headers = await login(self.client, account)
+        billing = self.profiles[account]["billing"]
+        today = local_date()
+        yesterday = today - timedelta(days=1)
+        billing["payment"] = [
+            {"sum": "123", "date": f"({yesterday:%d.%m.%y})"},
+            {"sum": "456", "date": f"({today:%d.%m.%y})"},
+        ]
+
+        async def answer(prompt):
+            start = len(self.requests)
+            response = await self.client.post("/chat", headers=headers, json={"message": prompt})
+            event, = decode_events(response)[1:]
+            self.assertEqual(event["type"], "message")
+            self.assertFalse(event.get("buttons"))
+            self.assertEqual(self.requests[start:], [("GET", "/profile")])
+            return event["text"]
+
+        for prompt in ("Покажите историю пополнений", "Какие платежи были недавно?", "Что за последние поступления?"):
+            with self.subTest(prompt=prompt):
+                result = await answer(prompt)
+                self.assertIn("456,00 ₽", result)
+                self.assertIn("123,00 ₽", result)
+                self.assertLess(result.index("456,00 ₽"), result.index("123,00 ₽"))
+
+        result = await answer("Покажи пополнения за вчера")
+        self.assertIn("123,00 ₽", result)
+        self.assertNotIn("456,00 ₽", result)
+        for prompt in ("Покажи пополнения на 456 рублей", "Покажи пополнения на 456"):
+            result = await answer(prompt)
+            self.assertIn("456,00 ₽", result)
+            self.assertNotIn("123,00 ₽", result)
+        self.assertIn("За какой период", await answer("Покажи пополнения за прошлый год"))
+        response = await self.client.post("/chat", headers=headers, json={
+            "message": "Покажи последние пополнения и почему списали 37 рублей?",
+        })
+        events = decode_events(response)[1:]
+        history, = [event["text"] for event in events if event.get("text", "").startswith("Последние пополнения")]
+        self.assertIn("123,00 ₽", history)
+        self.assertIn("456,00 ₽", history)
+        self.assertTrue(any("списани" in event.get("text", "") for event in events if event["text"] != history))
+        self.assertIn("На какую сумму", await answer("Проверь, зачислился ли перевод?"))
+        billing["payment"] = []
+        self.assertIn("нет подходящих пополнений", await answer("Покажи историю пополнений"))
+        billing["payment"] = None
+        self.assertIn("недоступна", await answer("Покажи историю пополнений"))
 
     async def test_payment_lookup_distinguishes_amount_date_duplicates_and_missing_history(self):
         account = "9000000004"
@@ -724,6 +773,7 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         result = self.app.state.stand.knowledge.search(query, "свердловская область", precise=True)
         self.assertEqual(result["title"], self.expected_kb_q)
         self.assertEqual(result["related"][0]["title"], "Как пользоваться интернетом в роуминге?")
-        self.assertEqual(result["related"][0]["text"], "")
+        self.assertIn("Интернетом в роуминге", result["related"][0]["text"])
+        self.assertLessEqual(len(result["related"][0]["text"]), 800)
         simple = self.app.state.stand.knowledge.search("Как раздать вайфай?", "свердловская область", precise=True)
         self.assertNotIn("related", simple)

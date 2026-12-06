@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .chat_diagnostics import record
+from .security import contains_secret
 
 
 SITE_DATA = Path(__file__).with_name("data") / "motiv_site_kb.jsonl"
@@ -221,11 +222,25 @@ class Article:
     title_words: frozenset[str]
     body_words: frozenset[str]
 
-    def result(self, score):
+    def result(self, score, terms=()):
         # Цены, учётные данные и команды остаются на странице источника.
         excerpt = self.text.strip()
-        if SENSITIVE_EXCERPT.search(excerpt) or len(excerpt) > 800:
+        if SENSITIVE_EXCERPT.search(excerpt) or contains_secret(excerpt):
             excerpt = ""
+        elif len(excerpt) > 800:
+            sentences = re.split(r"(?<=[.!?])\s+|\n+", excerpt)
+            fragments = []
+            paragraph = ""
+            for sentence in sentences:
+                if len(paragraph) + len(sentence) + 1 <= 800:
+                    paragraph = f"{paragraph} {sentence}".strip()
+                    continue
+                if paragraph:
+                    fragments.append(paragraph)
+                paragraph = sentence if len(sentence) <= 800 else ""
+            if paragraph:
+                fragments.append(paragraph)
+            excerpt = max(fragments, key=lambda fragment: len(words(fragment).intersection(terms)), default="")
         return {
             "article_id": self.id, "title": self.title, "section": self.section,
             "text": excerpt, "url": self.url, "score": score,
@@ -240,6 +255,7 @@ class KnowledgeExtension:
         self.article_entities = {}
         self.entity_articles = defaultdict(set)
         self.term_articles = defaultdict(set)
+        self.body_articles = defaultdict(set)
         self.neighbors = defaultdict(set)
         for left, right in RELATIONS:
             self.neighbors[left].add(right)
@@ -266,6 +282,8 @@ class KnowledgeExtension:
                 self.entity_articles[entity].add(article.id)
             for term in article.title_words:
                 self.term_articles[term].add(article.id)
+            for term in article.body_words:
+                self.body_articles[term].add(article.id)
 
     def search(self, query, region, *, precise=False, upstream=()):
         return next(iter(self.search_top(query, region, limit=1, precise=precise, upstream=upstream)), None)
@@ -304,7 +322,8 @@ class KnowledgeExtension:
                          if isinstance(item.get("text"), str)}
         seeded_ids = set().union(*(self.entity_articles.get(entity, ()) for entity in anchors))
         lexical_ids = set().union(*(self.term_articles.get(term, ()) for term in terms))
-        candidate_ids = seeded_ids | lexical_ids
+        body_ids = set().union(*(self.body_articles.get(term, ()) for term in terms))
+        candidate_ids = seeded_ids | lexical_ids | body_ids
         choices = []
         for article_id in candidate_ids:
             article = self.articles[article_id]
@@ -321,9 +340,11 @@ class KnowledgeExtension:
             coverage = len(matched) / len(terms)
             lexical = bool(matched) and coverage >= 0.5 and (not precise or len(matched) >= 2)
             semantic = bool(matched_entities & SPECIFIC) or len(matched_entities) >= 2
-            if not (lexical or semantic or target_title):
+            body_matches = terms & article.body_words
+            body_match = len(body_matches) >= 3 and len(body_matches) / len(terms) >= 0.75
+            if not (lexical or semantic or target_title or body_match):
                 continue
-            score = (4 * len(matched) + coverage + len(terms & article.body_words) / len(terms)
+            score = (4 * len(matched) + coverage + len(body_matches) / len(terms)
                      + 3 * len(matched_entities) + 6 * len(matched_entities & SPECIFIC))
             choices.append((score, article))
         if not choices:
@@ -339,7 +360,7 @@ class KnowledgeExtension:
             if key in seen:
                 continue
             seen.add(key)
-            result = article.result(score)
+            result = article.result(score, terms)
             if not product_codes:
                 related = self.related_sources(article, related_anchors, upstream_titles, upstream_text)
                 if related:

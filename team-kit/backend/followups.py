@@ -3,6 +3,8 @@
 import re
 from itertools import zip_longest
 
+from .models import ROAMING_SETUP_TOPIC
+
 BALANCE = ("balance", "Какой у меня баланс?")
 NEXT_CHARGE = ("next_charge", "Когда следующее списание?")
 COVERAGE = ("coverage", "Хватит ли денег на абонплату?")
@@ -27,6 +29,7 @@ QUESTIONS = {
     "service_options": (PACKS, COVERAGE),
 }
 KB_QUESTIONS = (
+    (ROAMING_SETUP_TOPIC, (PACKS, BALANCE)),
     ("роуминг", (("roaming_settings", "Как настроить интернет в роуминге?"), PACKS, BALANCE)),
     ("apn", (DIAGNOSE, PACKS, ("tethering", "Как настроить режим модема?"))),
     ("модем", (("apn", "Как настроить точку доступа APN?"), PACKS, DIAGNOSE)),
@@ -63,7 +66,7 @@ def select_followups(intents, outcomes, events, *, kb_topic=""):
         if intent == "kb":
             questions = next(
                 (items for fragment, items in KB_QUESTIONS if fragment in kb_topic.casefold()),
-                (("kb_details", "Можно подробнее об этой настройке?"),),
+                (),
             )
         else:
             questions = QUESTIONS.get(intent, ())
