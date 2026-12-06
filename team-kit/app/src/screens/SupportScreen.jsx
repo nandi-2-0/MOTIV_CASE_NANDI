@@ -39,6 +39,15 @@ function servicesWord(n) {
   return 'услуг';
 }
 
+/** Согласование «подключенн*» с числом услуг. */
+function connectedServicesWord(n) {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return 'подключенная';
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'подключенные';
+  return 'подключенных';
+}
+
 function parseRuDate(s) {
   if (!s || typeof s !== 'string') return null;
   const m = s.trim().match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
@@ -186,6 +195,7 @@ export default function SupportScreen({ profile, onOpenChat, onOpenAppeals, onOp
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [article, setArticle] = useState(null);
+  const [callSupportOpen, setCallSupportOpen] = useState(false);
   const [listening, setListening] = useState(false);
   const [speechError, setSpeechError] = useState('');
   const abortRef = useRef(null);
@@ -482,7 +492,7 @@ export default function SupportScreen({ profile, onOpenChat, onOpenAppeals, onOp
                   onClick={() => onSuggestChat?.(SUPPORT_QUERIES.services)}
                 >
                   <div className="sup-chip-text">
-                    Проверить {servicesCount} подключенных {servicesWord(servicesCount)}
+                    Проверить {servicesCount} {connectedServicesWord(servicesCount)} {servicesWord(servicesCount)}
                   </div>
                   <FiList className="sup-chip-mark" {...iconProps} />
                 </button>
@@ -562,7 +572,19 @@ export default function SupportScreen({ profile, onOpenChat, onOpenAppeals, onOp
             </div>
           </div>
 
-          <div className="row">
+          <div
+            className="row"
+            style={{ cursor: 'pointer' }}
+            role="button"
+            tabIndex={0}
+            onClick={() => setCallSupportOpen(true)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setCallSupportOpen(true);
+              }
+            }}
+          >
             <div className="row-ic">
               <FiPhone {...iconProps} />
             </div>
@@ -591,6 +613,37 @@ export default function SupportScreen({ profile, onOpenChat, onOpenAppeals, onOp
         onClose={() => setArticle(null)}
         onAskAgent={askAgent}
       />
+
+      {callSupportOpen && (
+        <div
+          className="support-call-backdrop"
+          role="presentation"
+          onClick={() => setCallSupportOpen(false)}
+        >
+          <div
+            className="support-call-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="support-call-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="support-call-tt" id="support-call-title">Позвонить в поддержку</div>
+            <div className="support-call-lines">
+              <p>
+                <a href="tel:111">111</a>
+                {' — бесплатно с мобильного «Мотив».'}
+              </p>
+              <p>
+                <a href="tel:88002400000">8 800 240-00-00</a>
+                {' — бесплатно с любого телефона в РФ'}
+              </p>
+            </div>
+            <button type="button" className="support-call-close" onClick={() => setCallSupportOpen(false)}>
+              Закрыть
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
