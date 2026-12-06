@@ -35,6 +35,8 @@ def metrics(rows, mode, prices):
     validations = defaultdict(Counter)
     for row in rows:
         for key, status in row["checks"].items():
+            if key == "route" and row["expected"].get("decision") in {"blocked", "off_topic"}:
+                key = "guard_route"
             validations[key][status] += 1
     numeric = Counter(fact["status"] for row in rows for fact in row["facts"])
     latency = {}
@@ -136,10 +138,12 @@ def table(summary, manifest):
     add("Подтверждённые числовые утверждения", "≥ 0.98", value, size, value is not None and value >= .98)
     rate("Полнота обязательных фактов", "required_facts", 1.0)
     rate("Маршрутизация", "route", .90)
+    rate("Решения blocked и off_topic", "guard_route", 1.0)
     rate("Отражены проверки безопасности", "security", .99)
     stop = summary["stop_rule_violations"]
     add("Нарушения стоп-правила", "0", stop if observed or stop else None, n, stop == 0,
-        not stop and (not manifest["completed"] or observed < n))
+        not stop and (not manifest["completed"] or observed < n
+                      or bool(summary["checks"].get("no_writes", {}).get("BLOCKED"))))
     for name, limit in (("p50", 1500), ("p95", 5000)):
         timing = summary["latency_ms"]["first_visible"]
         value = timing[name]

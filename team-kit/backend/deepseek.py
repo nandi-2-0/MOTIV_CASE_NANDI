@@ -7,7 +7,7 @@ import httpx
 
 from .chat_diagnostics import record
 from .models import INTENTS, OfflineStrong, ProviderReply
-from .security import SubscriberModelBudget
+from .security import model_subscriber_budget
 
 
 MODEL = "deepseek-flash"
@@ -79,7 +79,7 @@ class DeepSeekTrial(OfflineStrong):
         self.input_tokens = 0
         self.output_tokens = 0
         self.last_error = None
-        self.subscriber_budget = SubscriberModelBudget(SUBSCRIBER_CALL_LIMIT)
+        self.subscriber_budget = model_subscriber_budget(SUBSCRIBER_CALL_LIMIT, self.call_limit)
 
     def status(self):
         return {

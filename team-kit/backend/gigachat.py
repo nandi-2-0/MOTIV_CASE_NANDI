@@ -15,7 +15,7 @@ import httpx
 from .deepseek import INPUT_LIMIT, OUTPUT_LIMIT
 from .chat_diagnostics import record
 from .models import INTENTS, OfflineStrong, ProviderReply
-from .security import SubscriberModelBudget
+from .security import model_subscriber_budget
 
 MODEL = "GigaChat-2"
 OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
@@ -69,7 +69,7 @@ class GigaChatTrial(OfflineStrong):
         if self.call_limit <= 0:
             raise ValueError("Недопустимый лимит GigaChat")
         self.last_error = None
-        self.subscriber_budget = SubscriberModelBudget(SUBSCRIBER_CALL_LIMIT)
+        self.subscriber_budget = model_subscriber_budget(SUBSCRIBER_CALL_LIMIT, self.call_limit)
 
     def status(self):
         return {

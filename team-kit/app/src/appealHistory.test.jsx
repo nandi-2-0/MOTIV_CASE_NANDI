@@ -7,6 +7,8 @@ import { firstAccount, secondAccount } from './appealHistory.fixtures';
 let mockIdentity;
 const mockListeners = new Set();
 
+jest.mock('./agent', () => ({ proactiveHint: async () => null }));
+
 jest.mock('./stand', () => ({
   ...jest.requireActual('./stand'),
   READ_ONLY: true,

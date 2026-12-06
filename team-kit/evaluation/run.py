@@ -248,6 +248,11 @@ async def collect(args, path, client, cases, dataset_sha, prices, server):
         return 2
     if args.mode == "live" and not summary["economics"]["network_calls"]:
         return 3
+    if args.require_live_success and (
+        summary["economics"]["fallback_turns"] or summary["economics"]["calls_missing_usage"]
+        or summary["economics"]["turns_with_unreconciled_traffic"]
+    ):
+        return 3
     return int(not manifest["completed"] or bool(summary["errors"]))
 
 
@@ -272,6 +277,26 @@ def compare(paths):
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
+def reprice(source, destination, config):
+    manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+    if manifest["mode"] != "live" or not manifest["completed"]:
+        raise ValueError("Repricing requires a complete live journal")
+    prices = load_prices(config)
+    if not prices:
+        raise ValueError("Repricing requires a dated price configuration")
+    journal = (source / "results.jsonl").read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in journal.splitlines()]
+    if [row["id"] for row in rows] != manifest["selected_ids"]:
+        raise ValueError("Journal does not match the run manifest")
+    destination.mkdir(parents=True, exist_ok=True)
+    with (destination / "results.jsonl").open("x", encoding="utf-8") as stream:
+        stream.write(journal)
+    manifest.update(prices=prices, repriced_utc=datetime.now(timezone.utc).isoformat(),
+                    priced_source_journal_sha256=hashlib.sha256(journal.encode()).hexdigest())
+    render(destination, rows, manifest, prices)
+    print(destination)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("offline", "live", "official"), default="offline")
@@ -285,14 +310,20 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--max-calls", type=int)
+    parser.add_argument("--require-live-success", action="store_true")
     parser.add_argument("--compare", nargs=2, type=Path, metavar=("BASELINE", "CANDIDATE"))
+    parser.add_argument("--reprice", type=Path, metavar="COMPLETED_LIVE_RUN")
     args = parser.parse_args()
     if args.resume and not args.output:
         parser.error("--resume requires --output")
+    if args.reprice and (not args.output or not args.config):
+        parser.error("--reprice requires --output and --config")
     if args.mode != "offline" and not args.url:
         parser.error("--url is required outside offline mode")
     if args.mode == "live" and not (args.max_calls and args.max_calls > 0):
         parser.error("live requires --max-calls")
+    if args.require_live_success and args.mode != "live":
+        parser.error("--require-live-success requires live mode")
     if args.mode == "official" and not args.case:
         parser.error("official needs an explicit --case and a read-only test server")
     if not 0 < args.timeout <= 300:
@@ -300,6 +331,9 @@ def main():
     try:
         if args.compare:
             compare(args.compare)
+            return 0
+        if args.reprice:
+            reprice(args.reprice, args.output, args.config)
             return 0
         return asyncio.run(run(args))
     except (ValueError, KeyError, OSError, httpx.HTTPError) as exc:

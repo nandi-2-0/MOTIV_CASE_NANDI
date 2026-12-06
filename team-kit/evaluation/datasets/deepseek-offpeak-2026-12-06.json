@@ -1,0 +1,15 @@
+{
+  "prices": {
+    "deepseek-flash": {
+      "provider": "DeepSeek",
+      "currency": "USD",
+      "unit_tokens": 1000000,
+      "input": "0.15",
+      "cached": "0.003",
+      "output": "0.60",
+      "source": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "as_of": "2026-12-06",
+      "applies_to": "Off-peak only. Check the provider's UTC schedule for the measured requests."
+    }
+  }
+}

@@ -1,5 +1,6 @@
 """Ограничения локального API и безопасные ответы на отказы."""
 
+import os
 import re
 import unicodedata
 from collections import deque
@@ -57,6 +58,14 @@ class SubscriberModelBudget:
         # Вызывается без await одновременно с резервированием общего бюджета.
         self.attempted[number] = count + 1
         return True
+
+
+def model_subscriber_budget(default, total):
+    dedicated = os.getenv("MOTIV_EVALUATION") == "1" and os.getenv("MOTIV_DEMO") == "1"
+    requested = int(os.getenv("MOTIV_EVAL_SUBSCRIBER_CALL_LIMIT", default)) if dedicated else default
+    if requested < 1:
+        raise ValueError("Недопустимый лимит вызовов для тестового абонента")
+    return SubscriberModelBudget(min(requested, total))
 
 
 class RequestLimits:

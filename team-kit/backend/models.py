@@ -1191,12 +1191,13 @@ class ModelRouter:
         )
 
     async def synthesize(self, message: str, facts: tuple[str, ...]) -> Synthesis:
-        if not facts:
-            return Synthesis((), "template", ())
+        if not facts or not hasattr(self.strong, "synthesize"):
+            return Synthesis(facts, "template", ())
         payload, call = await self._invoke(
             self.strong, "strong", "synthesize", (message, facts),
             lambda result: _validate_order(result, facts),
         )
         if payload is None:
+            record("model_fallback", reason="synthesis_failed")
             return Synthesis(facts, "fallback", (call,))
         return Synthesis(tuple(facts[index] for index in payload["fact_order"]), "strong", (call,))

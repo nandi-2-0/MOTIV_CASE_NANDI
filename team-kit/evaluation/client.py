@@ -12,7 +12,7 @@ import httpx
 CONTENT = frozenset({"message", "card", "handoff"})
 PRIVATE = re.compile(r"(?i)\b(?:bearer\s+|sk-|gsk_|ghp_)[\w-]+|\b[\w-]{25,}\b|\b\d{6,}\b")
 SECRET = re.compile(r"(?i)(?:код|pin|otp|парол[ьяь]|sms|смс)[^.!?\n\d]{0,40}\d{4,8}")
-FIELDS = {"type", "text", "summary", "title", "rows", "buttons", "checked"}
+FIELDS = {"type", "text", "label", "summary", "title", "rows", "buttons", "checked"}
 
 
 def safe_text(value):
