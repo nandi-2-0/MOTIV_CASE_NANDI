@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
 import StatusBar from './components/StatusBar';
 import TabBar from './components/TabBar';
 import AccountMenu from './components/AccountMenu';
@@ -11,6 +11,9 @@ import ChatScreen from './screens/ChatScreen';
 import LoginScreen from './screens/LoginScreen';
 import { getSessionIdentity, subscribeSession, getProfile, getToken, READ_ONLY } from './stand';
 import { proactiveHint } from './agent';
+
+// react-leaflet — ESM; подключаем карту лениво, чтобы Jest/обычный App не тащили его в общий бандл импортов.
+const OfficesScreen = lazy(() => import('./screens/OfficesScreen'));
 
 // Макет приложения Мотива: Главная (данные со стенда), Поддержка, чат с агентом.
 export default function App() {
@@ -95,6 +98,7 @@ export default function App() {
     setScreen('chat');
   };
   const goAppeals = () => { setOpenedAppeal(null); setPrev('support'); setScreen('appeals'); };
+  const goOffices = () => { setPrev('support'); setScreen('offices'); };
   const goAppeal = (id) => { setOpenedAppeal({ identity: sessionIdentity, id }); setPrev('appeals'); setScreen('appeal'); };
   const goResumeChat = (appeal) => {
     setSeed(null);
@@ -107,7 +111,7 @@ export default function App() {
   const consumeResume = useCallback(() => setResumeAppeal(null), []);
   const consumeSeed = useCallback(() => setSeed(null), []);
   useEffect(() => {
-    if (screen !== 'chat' && screen !== 'appeals' && screen !== 'appeal') return undefined;
+    if (screen !== 'chat' && screen !== 'appeals' && screen !== 'appeal' && screen !== 'offices') return undefined;
     window.history.pushState({ screen }, '');
     const onPop = () => {
       if (screen === 'appeal') setScreen('appeals');
@@ -143,11 +147,17 @@ export default function App() {
                 profile={profile}
                 onOpenChat={(draftText) => goChat(draftText || null, 'support')}
                 onOpenAppeals={goAppeals}
+                onOpenOffices={goOffices}
                 onTopUp={READ_ONLY ? undefined : () => { setScreen('home'); setTopUp(true); }}
                 onSuggestChat={(text) => goChat(text, 'support')}
               />
               <TabBar active="support" onNavigate={setScreen} />
             </>
+          )}
+          {authed && screen === 'offices' && (
+            <Suspense fallback={<div className="appeal-status" role="status">Загружаем карту…</div>}>
+              <OfficesScreen onBack={() => setScreen('support')} />
+            </Suspense>
           )}
           {authed && (screen === 'appeals' || (screen === 'appeal' && !appealId)) && (
             <AppealsScreen

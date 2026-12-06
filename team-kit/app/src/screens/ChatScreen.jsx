@@ -338,6 +338,34 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
   const onButton = (b) => {
     if (closing.current || closeState) return;
     if (b.kind === 'reply') sendMessage(b.text || b.label);
+    else if (b.kind === 'link' && b.url) {
+      const url = withToken(b.url);
+      if (url) window.open(url, '_blank', 'noopener,noreferrer');
+    }
+    else if (b.kind === 'route' && typeof b.url === 'string' && b.url.startsWith('https://yandex.ru/maps/?')) {
+      window.open(b.url, '_blank', 'noopener,noreferrer');
+    }
+    else if (b.kind === 'location') {
+      const fail = () => push({
+        role: 'assistant',
+        text: 'Геолокация выключена. Напишите улицу и город, например: Репина, Екатеринбург.',
+      });
+      if (!navigator.geolocation) {
+        fail();
+        return;
+      }
+      const ask = () => navigator.geolocation.getCurrentPosition(
+        (pos) => sendMessage(`Мои координаты ${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`),
+        fail,
+        { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 },
+      );
+      if (navigator.permissions?.query) {
+        navigator.permissions.query({ name: 'geolocation' }).then((status) => {
+          if (status.state === 'denied') fail();
+          else ask();
+        }).catch(ask);
+      } else ask();
+    }
     else if (b.kind === 'topup') setTopUp(b);
     else if (b.kind === 'service') setSheet(b);
     else if (b.kind === 'handoff' && persona !== 'operator') offerHandoff(b);
@@ -439,9 +467,18 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
           if (m.steps) return null;
           const isUser = m.role === 'user';
           const actions = (m.buttons || []).flatMap((button) => {
-            if (button.kind !== 'link') return [button];
-            const href = withToken(button.url);
-            return href ? [{ ...button, href }] : [];
+            if (button.kind === 'link') {
+              const href = withToken(button.url);
+              return href ? [{ ...button, href }] : [];
+            }
+            if (
+              button.kind === 'route'
+              && typeof button.url === 'string'
+              && button.url.startsWith('https://yandex.ru/maps/?')
+            ) {
+              return [{ ...button, href: button.url }];
+            }
+            return [button];
           });
           return (
             <React.Fragment key={m.id}>
@@ -460,11 +497,14 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
                   <div className="msg-actions-row">
                     {actions.map((b, i) => {
                       const className = 'msg-action-btn' + (i > 0 ? ' secondary' : '');
-                      return b.kind === 'link' ? (
-                        <a key={i} className={className} href={b.href} target="_blank" rel="noopener noreferrer">
-                          {b.label}
-                        </a>
-                      ) : (
+                      if ((b.kind === 'link' || b.kind === 'route') && b.href) {
+                        return (
+                          <a key={i} className={className} href={b.href} target="_blank" rel="noopener noreferrer">
+                            {b.label}
+                          </a>
+                        );
+                      }
+                      return (
                         <button key={i} className={className} disabled={busy || handoffPending} onClick={() => onButton(b)}>
                           {b.label}
                         </button>
