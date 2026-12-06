@@ -335,7 +335,7 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         )
         async with httpx.AsyncClient(base_url="http://client", transport=httpx.ASGITransport(app=app)) as client:
             headers = await login(client, "9000000001")
-            for error in ("network_error", "timeout", "http_429", "invalid_output"):
+            for error in ("network_error", "timeout", "http_429", "invalid_json"):
                 with self.subTest(error=error):
                     requests = []
                     start = len(self.requests)
@@ -724,6 +724,7 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         result = self.app.state.stand.knowledge.search(query, "свердловская область", precise=True)
         self.assertEqual(result["title"], self.expected_kb_q)
         self.assertEqual(result["related"][0]["title"], "Как пользоваться интернетом в роуминге?")
-        self.assertEqual(result["related"][0]["text"], "")
+        self.assertIn("Интернетом в роуминге", result["related"][0]["text"])
+        self.assertLessEqual(len(result["related"][0]["text"]), 800)
         simple = self.app.state.stand.knowledge.search("Как раздать вайфай?", "свердловская область", precise=True)
         self.assertNotIn("related", simple)

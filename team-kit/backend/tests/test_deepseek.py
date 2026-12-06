@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import unittest
@@ -7,6 +8,8 @@ import httpx
 
 from backend.deepseek import CALL_LIMIT, DeepSeekTrial
 from backend.main import create_app
+from backend.models import ModelRouter
+from backend.security import model_subscriber
 from evaluate import decode_events, login
 
 
@@ -151,7 +154,9 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sent["max_tokens"], 256)
             self.assertNotIn("tools", sent)
             self.assertEqual(json.loads(sent["messages"][1]["content"]),
-                             {"message": "Сколько у меня кэша?", "previous_intents": ["balance"]})
+                             {"message": "Сколько у меня кэша?", "previous_intents": ["balance"],
+                              "recent_turns": [{"tasks": ["balance"], "outcomes": ["self"],
+                                                "shown_operations": 0, "shown_service_offers": 0}]})
             return mocked_response(classification("balance"))
 
         trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(provider))
@@ -186,6 +191,87 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
         result = await trial.classify("Сколько у меня кэша?", ())
         self.assertEqual(result.error, "call_limit")
         self.assertEqual(len(requests), CALL_LIMIT)
+
+    async def test_recovering_windows_keep_per_subscriber_and_global_limits(self):
+        time = 0.0
+        with patch.dict(os.environ, {
+            "MOTIV_DEEPSEEK_CALL_LIMIT": "2", "MOTIV_DEEPSEEK_CALL_WINDOW": "20",
+            "MOTIV_DEEPSEEK_SUBSCRIBER_CALL_LIMIT": "1", "MOTIV_DEEPSEEK_SUBSCRIBER_WINDOW": "5",
+        }):
+            trial = DeepSeekTrial("synthetic-test-key", clock=lambda: time, transport=httpx.MockTransport(
+                lambda request: httpx.Response(429)
+            ))
+        with model_subscriber("synthetic-account"):
+            self.assertEqual((await trial.classify("Запрос", ())).error, "http_429")
+            self.assertEqual((await trial.classify("Запрос", ())).error, "subscriber_call_limit")
+            time = 5
+            self.assertEqual((await trial.classify("Запрос", ())).error, "http_429")
+            time = 10
+            self.assertEqual((await trial.classify("Запрос", ())).error, "call_limit")
+            time = 20
+            self.assertEqual(trial.status()["remaining"], 2)
+            self.assertEqual((await trial.classify("Запрос", ())).error, "http_429")
+        self.assertEqual(trial.attempted, 3)
+
+    async def test_timeout_and_invalid_route_respect_shared_deadline(self):
+        async def late(request):
+            await asyncio.sleep(1)
+            return mocked_response(classification("packs"))
+
+        with patch.dict(os.environ, {"MOTIV_DEEPSEEK_TIMEOUT": "0.01"}):
+            trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(late))
+        self.assertEqual((await trial.classify("Запрос", ())).error, "timeout")
+
+        def invalid(request):
+            return mocked_response(None)
+
+        with patch.dict(os.environ, {"MOTIV_DEEPSEEK_RETRY_INVALID": "1"}):
+            trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(invalid))
+        route = await ModelRouter(mode="strong", strong=trial).route("Запрос", deadline=0)
+        self.assertEqual([call.error for call in route.calls], ["turn_deadline"])
+        self.assertEqual(trial.attempted, 0)
+        route = await ModelRouter(mode="strong", strong=trial).route("Запрос")
+        self.assertEqual([call.error for call in route.calls], ["invalid_output", "invalid_output"])
+        self.assertEqual(trial.attempted, 2)
+
+    async def test_model_keeps_known_task_when_another_needs_clarification(self):
+        payload = {**classification("packs"), "needs_review": True,
+                   "parameters": {"packs": {"data": "гигабайты"}}}
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
+            lambda request: mocked_response(payload)
+        ))
+        route = await ModelRouter(mode="strong", strong=trial).route("Гигабайты покажи и объясни кое-что")
+        self.assertEqual(route.source, "strong")
+        self.assertEqual(route.intents, ("packs", "clarify"))
+        self.assertEqual(route.parameters, {"packs": {"data": "Гигабайты"}})
+
+    async def test_composition_keeps_personal_facts_local_and_rejects_unverified_claims(self):
+        outputs = iter((
+            "Вот что видно в детализации.\n{fact_0}\n{fact_1}\n{fact_2}",
+            "{fact_0}\n{fact_2}\n{fact_1}",
+            "{fact_0}\n{fact_1}\n{fact_2}\nМы гарантируем возврат.",
+        ))
+
+        def provider(request):
+            sent = json.loads(request.content)
+            self.assertEqual(sent["response_format"], {"type": "json_object"})
+            context = json.loads(sent["messages"][1]["content"])
+            self.assertEqual([item["kind"] for item in context["facts"]],
+                             ["debit_summary", "displayed_debit", "displayed_debit"])
+            self.assertNotIn("52,15", request.content.decode())
+            self.assertNotIn("Музыка", request.content.decode())
+            return mocked_response({"answer": next(outputs)})
+
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(provider))
+        router = ModelRouter(mode="strong", strong=trial)
+        facts = ("Всего 52,15 ₽.", "1. Музыка 49,90 ₽.", "2. Звонок 2,25 ₽.")
+        labels = ("debit_summary", "displayed_debit", "displayed_debit")
+        result = await router.synthesize("За что были списания?", facts, labels=labels)
+        self.assertEqual(result.facts, ("Вот что видно в детализации.", *facts))
+        for _ in range(2):
+            result = await router.synthesize("За что были списания?", facts, labels=labels)
+            self.assertEqual(result.facts, facts)
+            self.assertEqual(result.calls[0].error, "invalid_output")
 
     async def test_backend_checks_action_condition_even_if_provider_omits_it(self):
         prompt = "Интернет сломался, и если там ноль трафика — хочу докупить 3 ГБ."
@@ -238,6 +324,18 @@ class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
                 "message": "Оператор не нужен. Сам разберусь.",
             }))
             self.assertFalse(any(event["type"] == "handoff" for event in events))
+
+    async def test_explicit_refund_decline_blocks_handoff_with_or_without_model(self):
+        for trial in (None, DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
+            lambda request: mocked_response(classification("refund"))
+        ))):
+            app = create_app(demo=True, trial=trial)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
+                headers = await login(client, "9000000011")
+                events = decode_events(await client.post("/chat", headers=headers, json={
+                    "message": "Я хочу разобраться с подпиской, деньги назад не прошу.",
+                }))
+                self.assertFalse(any(event["type"] == "handoff" for event in events))
 
     async def test_exact_refund_scope_and_explicit_service_hold(self):
         def provider(request):

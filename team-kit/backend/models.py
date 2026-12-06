@@ -113,12 +113,18 @@ def requested_horizon(text: str) -> int | None:
 
 def coverage_requested(text: str, previous: tuple[str, ...] = ()) -> bool:
     text = _normalize(text)
-    goal = _has(r"хват\w*|протян\w*|достаточ\w*|покро\w*|на сколько дней", text)
+    goal = _has(r"хват\w*|протян\w*|достаточ\w*|покро\w*|на сколько дней|лишн\w*|переплат\w*", text)
     subject = _has(r"баланс|средств|денег|деньги|абонплат|плат[уы]\s+(?:за|по)|очередн\w*\s+плат", text)
     money_context = bool(set(previous) & {"balance", "coverage"}) and not _has(
         r"\b(?:гб|гигабайт\w*|минут\w*|смс|sms)\b", text
     )
     return goal and (subject or money_context) or (
+        "coverage" in previous and bool(re.fullmatch(
+            r"(?:а )?(?:учт\w* (?:то что )?(?:уже )?на сч[её]те|"
+            r"(?:мне )?(?:нужна |покажи\w* |назови\w* )?(?:только )?итогов(?:ая|ую) сумм[ау])[?!.]*",
+            re.sub(r",\s*", " ", text),
+        ))
+    ) or (
         money_context and requested_horizon(text) is not None
         and bool(re.fullmatch(r"(?:а\s+)?на\s+\w+\s+(?:дня|дней|день|суток|сутки)[?!.]*", text))
     )
@@ -156,8 +162,8 @@ _OPERATOR_DECLINE = (
     r"|\bне\s+переда\w*\s+(?:мое\s+)?обращен"
 )
 _OPERATOR_CONTACT = (
-    rf"\b(?:как|где)\s+(?:мне\s+)?(?:поговорить|связаться|соединиться|найти|дозвониться)\b"
-    rf"[^.!?]{{0,34}}\b{_HUMAN}\b"
+    rf"\b(?:как|где|помогите|подскажите)\s+(?:мне\s+)?(?:поговорить|связаться|соединиться|найти|дозвониться)\b"
+    rf"[^.!?]{{0,34}}\b(?:{_HUMAN}|сотрудник\w*)\b"
     r"|(?:^\s*|\b(?:какой|где|дайте|нужен|подскаж\w*|скаж\w*)\s+(?:мне\s+)?)"
     r"(?:номер|контакт\w*|телефон)\s+(?:службы\s+)?(?:оператор\w*|поддержк\w*)\b"
 )
@@ -369,9 +375,15 @@ def roaming_followup_question(message: str) -> bool:
 
 
 def direct_roaming_followup(message: str, previous_topic: str) -> Route | None:
-    if roaming_followup_question(message):
-        if previous_topic == "роуминг":
-            return Route(("kb",), False, "", "rules", (), 0, kb_query="роуминг")
+    destination_question = roaming_followup_question(message)
+    cost_followup = re.fullmatch(
+        r"(?:а )?(?:интернет|входящие(?: звонки)?(?: платные)?|"
+        r"(?:точные )?(?:цены|тарифы) (?:есть|известны)|сколько это стоит)[?!.]*",
+        " ".join(_normalize(message).split()),
+    )
+    if previous_topic == "роуминг" and (destination_question or cost_followup):
+        return Route(("kb",), False, "", "rules", (), 0, kb_query="роуминг")
+    if destination_question:
         return Route(("clarify",), False, "", "rules", (), 0)
     return None
 
@@ -916,7 +928,7 @@ def grounded_parameters(payload, message):
 
 
 def grounded_kb_topic(topic, message):
-    if topic in {"", "роуминг", "белые списки", "настройки APN режим модема", "режим модема"}:
+    if topic in {"роуминг", "белые списки", "настройки APN режим модема", "режим модема"}:
         return topic
     text = _normalize(message)
     if _has(r"\b(?:роуминг|за границ)", text):
@@ -925,7 +937,9 @@ def grounded_kb_topic(topic, message):
         return "белые списки"
     if _has(r"модем|разда\w*\s+интернет", text):
         return "режим модема"
-    return "настройки APN режим модема" if _has(r"\bapn\b|точк\w*\s+доступ", text) else ""
+    if _has(r"\bapn\b|точк\w*\s+доступ", text):
+        return "настройки APN режим модема"
+    return topic.strip() if topic.strip() and _normalize(topic.strip()) in text else ""
 
 
 def _validate_order(payload: object, facts: tuple[str, ...]) -> None:
@@ -938,6 +952,26 @@ def _validate_order(payload: object, facts: tuple[str, ...]) -> None:
         or set(order) != set(range(len(facts)))
     ):
         raise ValueError("synthesis loses or invents facts")
+
+
+COMPOSITION_LINES = frozenset({
+    "Вот что удалось проверить.",
+    "По вашему запросу доступны следующие данные.",
+    "Вот что видно в детализации.",
+    "По сумме и по отдельным операциям.",
+})
+
+
+def _validate_composition(payload, keys):
+    if not isinstance(payload, dict) or set(payload) != {"answer"} or not isinstance(payload["answer"], str):
+        raise ValueError("answer schema")
+    lines = payload["answer"].splitlines()
+    rendered = [line for line in lines if line in keys]
+    framing = [line for line in lines if line not in keys]
+    if tuple(rendered) != keys:
+        raise ValueError("answer changes the order or set of displayed facts")
+    if len(framing) > 1 or any(line not in COMPOSITION_LINES for line in framing):
+        raise ValueError("unsupported answer text")
 
 
 def _estimated_tokens(content: str) -> int:
@@ -957,7 +991,7 @@ class ModelRouter:
         self.strong = strong if strong is not None else OfflineStrong()
         self.timeout = timeout
 
-    async def _invoke(self, provider, name, task, args, validate):
+    async def _invoke(self, provider, name, task, args, validate, *, deadline=None, method=None):
         start = perf_counter()
         payload = None
         output_tokens = 0
@@ -966,8 +1000,12 @@ class ModelRouter:
         simulated = True
         input_tokens = _estimated_tokens(json.dumps(args, ensure_ascii=False))
         try:
-            payload = await asyncio.wait_for(getattr(provider, task)(*args), self.timeout)
-        except (TimeoutError, asyncio.TimeoutError):
+            timeout = self.timeout if deadline is None else min(self.timeout, deadline - perf_counter())
+            if timeout <= 0:
+                error = "turn_deadline"
+            else:
+                payload = await asyncio.wait_for((method or getattr(provider, task))(*args), timeout)
+        except TimeoutError:
             error = "timeout"
         except Exception:
             error = "provider_error"
@@ -997,17 +1035,19 @@ class ModelRouter:
                proposed_kb=bool(payload["kb_query"]) if task == "classify" and error is None else False)
         return (None if error else payload), call
 
-    async def route(self, message: str, previous: tuple[str, ...] = ()) -> Route:
+    async def route(self, message: str, previous: tuple[str, ...] = (), *, context=(), deadline=None) -> Route:
         if number_block_requested(message):
             return Route(("number_block",), False, "", "rules", (), 0)
         calls = []
         retries = 0
         payload = None
         source = "strong"
+        classify = getattr(self.strong, "classify_with_context", None) if context else None
+        strong_args = (message, previous, context) if classify else (message, previous)
         if self.mode == "cascade":
             payload, call = await self._invoke(
                 self.light, "light", "classify", (message, previous),
-                lambda result: _validate_route(result, message),
+                lambda result: _validate_route(result, message), deadline=deadline,
             )
             calls.append(call)
             source = "light"
@@ -1018,39 +1058,39 @@ class ModelRouter:
             )
             record("model_escalation", reason=reason)
             payload, call = await self._invoke(
-                self.strong, "strong", "classify", (message, previous),
-                lambda result: _validate_route(result, message),
+                self.strong, "strong", "classify", strong_args,
+                lambda result: _validate_route(result, message), deadline=deadline, method=classify,
             )
             calls.append(call)
             source = "strong"
-            if call.error == "invalid_output" and getattr(self.strong, "retry_invalid", 0):
+            if call.error in {"invalid_output", "invalid_json", "incomplete_output"} and getattr(
+                self.strong, "retry_invalid", 0,
+            ):
                 payload, call = await self._invoke(
-                    self.strong, "strong", "classify", (message, previous),
-                    lambda result: _validate_route(result, message),
+                    self.strong, "strong", "classify", strong_args,
+                    lambda result: _validate_route(result, message), deadline=deadline, method=classify,
                 )
                 calls.append(call)
                 retries += 1
         model_plan = payload if source == "strong" and not calls[-1].simulated else None
-        if payload is None or payload["needs_review"]:
+        if payload is None or (payload["needs_review"] and model_plan is None):
             record("model_fallback", reason="provider_failed" if payload is None else "provider_requested_review")
             payload = _classify(message, previous, broad=True)
             source = "fallback"
         intents = list(payload["intents"])
         parameters = grounded_parameters(payload, message)
-        if model_plan is not None and payload is not model_plan:
-            for intent, fields in grounded_parameters(model_plan, message).items():
-                parameters.setdefault(intent, fields)
+        model_intents = set(intents) if model_plan is not None else set()
         services = list(dict.fromkeys((intent, fragment) for intent, fragment in payload["services"]))
         for action, clause in _explicit_service_queries(message):
             if not any(verb == action and fragment in clause for verb, fragment in services):
                 services.append((action, clause))
             if action not in intents:
                 intents.append(action)
-        if services and "packs" in intents and not _has(
+        if services and "packs" in intents and "packs" not in model_intents and not _has(
             r"\b(?:сколько|остат(?:ок|ки)|осталось|есть ли)\b", _normalize(message)
         ):
             intents.remove("packs")
-        if services and "clarify" in intents:
+        if services and "clarify" in intents and "clarify" not in model_intents:
             intents.remove("clarify")
         clauses = [_normalize(clause) for clause in _service_clauses(message)]
         normalized = _normalize(message)
@@ -1063,7 +1103,7 @@ class ModelRouter:
             intents = ["diagnose"] if set(previous) & {"diagnose", "packs"} else ["clarify"]
         coverage = coverage_requested(message, previous)
         if coverage:
-            intents = [intent for intent in intents if intent not in {"balance", "next_charge", "tariff", "clarify"}]
+            intents = [intent for intent in intents if intent not in {"balance", "next_charge", "tariff", "clarify"} - model_intents]
             intents.append("coverage")
         diagnostic_status = _diagnostic_status(normalized)
         if "diagnose" in intents and diagnostic_status is False:
@@ -1077,7 +1117,7 @@ class ModelRouter:
                 for clause in clauses
             )
             incidental = {"clarify"} if balance_requested else {"clarify", "balance"}
-            intents = ["diagnose", *(intent for intent in intents if intent not in incidental | {"diagnose"})]
+            intents = ["diagnose", *(intent for intent in intents if intent not in (incidental - model_intents) | {"diagnose"})]
             if balance_requested and "balance" not in intents:
                 intents.append("balance")
         refund_decision = refund_requested(message, previous)
@@ -1121,7 +1161,7 @@ class ModelRouter:
             }.items():
                 if label in requested_fields or any(_has(pattern, clause) for clause in clauses):
                     incidental.discard(label)
-            intents = [intent for intent in intents if intent not in incidental]
+            intents = [intent for intent in intents if intent not in incidental - (model_intents - {"operator"})]
             if "charges" not in intents:
                 intents = [intent for intent in intents if intent != "clarify"]
                 intents.append("charges")
@@ -1156,7 +1196,7 @@ class ModelRouter:
         if conditional_network_check(message):
             settings_only = payload["kb_query"] in {"", "настройки APN режим модема"}
             incidental = {"tariff", "clarify"} | ({"kb"} if settings_only else set())
-            intents = ["diagnose", *(intent for intent in intents if intent not in incidental | {"diagnose"})]
+            intents = ["diagnose", *(intent for intent in intents if intent not in (incidental - model_intents) | {"diagnose"})]
         elif asks_for_connection_cause(message):
             intents = ["diagnose", *(intent for intent in intents if intent not in {"clarify", "diagnose"})]
         elif service_cause_check(message):
@@ -1171,6 +1211,8 @@ class ModelRouter:
             parsed_amount = debit_query(message, refund="refund" in intents and "charges" not in intents).amount
             if parsed_amount is not None:
                 amount = parsed_amount
+        if model_plan is not None and payload["needs_review"] and "clarify" not in intents:
+            intents.append("clarify")
         kb_query = grounded_kb_topic(payload["kb_query"], message)
         record("router_selection", source=source, proposed=payload["intents"],
                selected=list(dict.fromkeys(intents or ["clarify"])),
@@ -1186,12 +1228,24 @@ class ModelRouter:
             {intent: fields for intent, fields in parameters.items() if intent in intents}, model_plan,
         )
 
-    async def synthesize(self, message: str, facts: tuple[str, ...]) -> Synthesis:
+    async def synthesize(self, message: str, facts: tuple[str, ...], *, deadline=None, labels=()) -> Synthesis:
         if not facts:
             return Synthesis((), "template", ())
+        compose = getattr(self.strong, "compose", None)
+        if compose is not None:
+            keys = tuple(f"{{fact_{index}}}" for index in range(len(facts)))
+            payload, call = await self._invoke(
+                self.strong, "strong", "synthesize", (message, keys, labels or ("verified_fact",) * len(keys)),
+                lambda result: _validate_composition(result, keys), deadline=deadline, method=compose,
+            )
+            if payload is None:
+                return Synthesis(facts, "fallback", (call,))
+            verified = dict(zip(keys, facts, strict=True))
+            return Synthesis(tuple(verified.get(line, line) for line in payload["answer"].splitlines()),
+                             "strong", (call,))
         payload, call = await self._invoke(
             self.strong, "strong", "synthesize", (message, facts),
-            lambda result: _validate_order(result, facts),
+            lambda result: _validate_order(result, facts), deadline=deadline,
         )
         if payload is None:
             return Synthesis(facts, "fallback", (call,))

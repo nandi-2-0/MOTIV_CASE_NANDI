@@ -40,22 +40,31 @@ def model_subscriber(number):
 
 
 class SubscriberModelBudget:
-    """Квота попыток на номер на срок жизни общего бюджета провайдера."""
+    """Квота попыток на номер в окне, общем для всех сессий абонента."""
 
-    def __init__(self, limit):
+    def __init__(self, limit, period=None, *, clock=monotonic):
         self.limit = limit
-        self.attempted = {}
+        self.period = period
+        self.clock = clock
+        self.windows = {}
 
     def reserve(self):
         number = _model_subscriber.get()
         # Прямые служебные вызовы сохраняют общий лимит провайдера.
         if number is None:
             return True
-        count = self.attempted.get(number, 0)
-        if count >= self.limit or (number not in self.attempted and len(self.attempted) >= 1024):
+        now = self.clock()
+        count, deadline = self.windows.get(number, (0, 0))
+        if deadline <= now:
+            count, deadline = 0, now + self.period if self.period else float("inf")
+        if count >= self.limit:
             return False
-        # Вызывается без await одновременно с резервированием общего бюджета.
-        self.attempted[number] = count + 1
+        if number not in self.windows and len(self.windows) >= 1024:
+            self.windows = {key: value for key, value in self.windows.items() if value[1] > now}
+            if len(self.windows) >= 1024:
+                return False
+        # До первого await, в том же цикле событий, что и общий бюджет.
+        self.windows[number] = count + 1, deadline
         return True
 
 
