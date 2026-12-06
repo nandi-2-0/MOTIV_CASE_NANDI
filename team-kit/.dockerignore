@@ -1,7 +1,14 @@
 .env
 .env.*
 .secrets
+**/node_modules
+**/__pycache__
+**/.venv*
+**/build
+**/dist
+**/graphify-out
+**/*.log
+**/*.dump
+evaluation/results
 app
 agent-example
-**/__pycache__
-**/.venv

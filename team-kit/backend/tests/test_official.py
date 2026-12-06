@@ -5,13 +5,15 @@ from urllib.parse import parse_qs
 
 import httpx
 
+from backend.billing_scenarios import search_billing_scenario
 from backend.demo import local_date
 from backend.deepseek import DeepSeekTrial
 from backend.fixtures import fixture_profiles
-from backend.knowledge_extension import KnowledgeExtension
-from backend.main import create_app
+from backend.knowledge_extension import KB_TOPICS, SVERDLOVSK, KnowledgeExtension, kb_title
+from backend.main import create_app, operation_target, selected_debit
 from backend.models import OfflineStrong
 from backend.official import OfficialStand, STAND_URL
+from backend.support_continuity import HotspotFacts, support_update
 from evaluate import decode_events, login
 
 
@@ -84,6 +86,60 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
                 await self.client.post("/chat", headers=headers, json={"message": query})
                 response = await self.client.post("/chat", headers=headers, json={"message": "Сколько осталось?"})
                 self.assertEqual(decode_events(response)[1]["rows"][0]["label"], label)
+
+    async def test_billing_search_reads_bound_profile_without_model_classification(self):
+        for account, expected_coverage in (("9000000001", "не хватает"), ("9000000004", "хватает")):
+            headers = await login(self.client, account)
+            for prompt, intent in (
+                ("В какой день берут абонентскую плату?", "next_charge"),
+                ("Куда со счёта делись деньги вчера?", "charges"),
+                ("Достанет денег на списание по моему тарифу?", "coverage"),
+            ):
+                with self.subTest(account=account, intent=intent):
+                    start = len(self.requests)
+                    response = await self.client.post("/chat", headers=headers, json={"message": prompt})
+                    response.raise_for_status()
+                    events = decode_events(response)
+                    trace = self.app.state.metrics[-1]
+                    self.assertEqual(trace["intents"], [intent])
+                    self.assertEqual(self.requests[start:], [("GET", "/profile")])
+                    self.assertFalse(any(call["task"] == "classify" for call in trace["calls"]))
+                    self.assertFalse(any(event["type"] == "handoff" or event.get("buttons") for event in events))
+                    profile = self.profiles[account]
+                    if intent == "next_charge":
+                        date = profile["billing"]["tariff"]["tariffPlan"]["nextChargeDate"]
+                        self.assertEqual(events[1]["rows"], [{"label": "Следующее списание", "value": date}])
+                    elif intent == "charges":
+                        yesterday = local_date() - timedelta(days=1)
+                        self.assertIn(f"{yesterday:%d.%m.%Y}", events[1]["text"])
+                        self.assertIn("Абонплата по тарифу", events[1]["text"])
+                    else:
+                        self.assertIn(expected_coverage, events[1]["text"])
+
+    def test_billing_search_abstains_on_different_goals_and_actions(self):
+        for prompt in (
+            "Когда начнёт действовать следующий тариф?",
+            "Проверь, какого дня подключили предыдущий тариф",
+            "Почему не сняли плату по тарифу вчера?",
+            "Когда снимут абонплату, если сначала поменять тариф?",
+            "Когда возьмут абонплату и сколько осталось минут?",
+            "Куда ушли деньги с банковского счёта сегодня?",
+            "Куда сегодня пропал доступ к балансу?",
+            "Когда снимут запрет на списание абонплаты?",
+            "Дотянет ли пакет минут до абонплаты?",
+            "Достанет ли денег на абонплату и новую подписку?",
+            "Мне подсказали «Когда снимут абонплату?». Хочу узнать баланс",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(search_billing_scenario(prompt))
+
+    def test_ringback_description_does_not_exclude_music_operation(self):
+        from backend.billing import parse_profile
+
+        profile = parse_profile(self.profiles["9000000011"])
+        for fragment in ("музыку вместо обычного гудка", "гудка"):
+            target = operation_target("Объясните списание за музыку вместо обычного гудка", profile, fragment)
+            self.assertEqual([op.title for op in profile.operations if selected_debit(op, target)], ["Музыка без границ"])
 
     async def test_coverage_uses_model_task_and_server_facts(self):
         from backend.models import ProviderReply
@@ -279,7 +335,7 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         )
         async with httpx.AsyncClient(base_url="http://client", transport=httpx.ASGITransport(app=app)) as client:
             headers = await login(client, "9000000001")
-            for error in ("network_error", "timeout", "http_429", "invalid_output"):
+            for error in ("network_error", "timeout", "http_429", "invalid_json"):
                 with self.subTest(error=error):
                     requests = []
                     start = len(self.requests)
@@ -401,6 +457,55 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(event["rows"], [{"label": "Баланс", "value": balance}])
                         self.assertEqual(self.requests[start:], [("GET", "/profile")])
                         self.assertFalse(any(button["kind"] == "service" for button in event.get("buttons", [])))
+
+    async def test_incoming_history_filters_are_optional_and_do_not_create_actions(self):
+        account = "9000000004"
+        headers = await login(self.client, account)
+        billing = self.profiles[account]["billing"]
+        today = local_date()
+        yesterday = today - timedelta(days=1)
+        billing["payment"] = [
+            {"sum": "123", "date": f"({yesterday:%d.%m.%y})"},
+            {"sum": "456", "date": f"({today:%d.%m.%y})"},
+        ]
+
+        async def answer(prompt):
+            start = len(self.requests)
+            response = await self.client.post("/chat", headers=headers, json={"message": prompt})
+            event, = decode_events(response)[1:]
+            self.assertEqual(event["type"], "message")
+            self.assertFalse(event.get("buttons"))
+            self.assertEqual(self.requests[start:], [("GET", "/profile")])
+            return event["text"]
+
+        for prompt in ("Покажите историю пополнений", "Какие платежи были недавно?", "Что за последние поступления?"):
+            with self.subTest(prompt=prompt):
+                result = await answer(prompt)
+                self.assertIn("456,00 ₽", result)
+                self.assertIn("123,00 ₽", result)
+                self.assertLess(result.index("456,00 ₽"), result.index("123,00 ₽"))
+
+        result = await answer("Покажи пополнения за вчера")
+        self.assertIn("123,00 ₽", result)
+        self.assertNotIn("456,00 ₽", result)
+        for prompt in ("Покажи пополнения на 456 рублей", "Покажи пополнения на 456"):
+            result = await answer(prompt)
+            self.assertIn("456,00 ₽", result)
+            self.assertNotIn("123,00 ₽", result)
+        self.assertIn("За какой период", await answer("Покажи пополнения за прошлый год"))
+        response = await self.client.post("/chat", headers=headers, json={
+            "message": "Покажи последние пополнения и почему списали 37 рублей?",
+        })
+        events = decode_events(response)[1:]
+        history, = [event["text"] for event in events if event.get("text", "").startswith("Последние пополнения")]
+        self.assertIn("123,00 ₽", history)
+        self.assertIn("456,00 ₽", history)
+        self.assertTrue(any("списани" in event.get("text", "") for event in events if event["text"] != history))
+        self.assertIn("На какую сумму", await answer("Проверь, зачислился ли перевод?"))
+        billing["payment"] = []
+        self.assertIn("нет подходящих пополнений", await answer("Покажи историю пополнений"))
+        billing["payment"] = None
+        self.assertIn("недоступна", await answer("Покажи историю пополнений"))
 
     async def test_payment_lookup_distinguishes_amount_date_duplicates_and_missing_history(self):
         account = "9000000004"
@@ -539,6 +644,90 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/chat", headers=headers, json=prompt)
         self.assertIn("Источник: сайт МОТИВ", decode_events(response)[1]["text"])
 
+    def test_kb_search_rewrites_requests_and_keeps_international_calls_distinct(self):
+        knowledge = KnowledgeExtension()
+        for topic, prompt in (
+            ("tethering", "Что нажать, чтобы на планшете открывался интернет со смартфона?"),
+            ("tethering", "Как зайти на сайт с ноута через айфон?"),
+            ("rollover", "Минуты, которые я не использовал, сохранятся на новый период?"),
+            ("international_call", "Позвоню из России на иностранный номер, сколько это будет стоить?"),
+            ("roaming_call", "Сколько возьмут, если я нахожусь за границей и позвоню в Россию?"),
+        ):
+            with self.subTest(topic=topic):
+                results = knowledge.search_top(prompt, SVERDLOVSK, precise=True)
+                self.assertEqual(kb_title(results[0]["title"]), kb_title(KB_TOPICS[topic][1]))
+                self.assertLessEqual(len(results), 3)
+                self.assertEqual(knowledge.search_top(prompt, "курганская область", precise=True), [])
+        for prompt in (
+            "Как раздать Wi-Fi с компьютера на смартфон?",
+            "Можно оформить перенос остатков на вторую сим?",
+            "Как передать фотографии с мобильника на компьютер?",
+            "Как отправить файл через интернет с телефона на ноутбук?",
+            "Могу ли поделиться оставшимися гигабайтами с другом?",
+            "Звоню из России человеку за границей на его российский номер. Какой тариф звонка?",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(knowledge.search_top(prompt, SVERDLOVSK, precise=True), [])
+
+    async def test_chat_answers_rewritten_kb_topics_with_source_and_limits(self):
+        self.app.state.stand.knowledge = KnowledgeExtension()
+        self.kb_results = []
+        self.expected_kb_q = "Как я могу настроить телефон в качестве модема?"
+        headers = await login(self.client, "9000000001")
+        for prompt, expected, source in (
+            ("Как открыть интернет на ПК через мобильник?", "Режим модема", "support#faq-category-9"),
+            ("У меня остались минуты. Сгорят ли они к следующему месяцу?", "своевременном списании", "services/perenos-ostatkov"),
+            ("Сколько будет стоить звонок из России в другую страну?", "международной связи", "services/mn-svyaz"),
+            ("Я сейчас в другой стране и хочу позвонить домой. Сколько возьмут?", "условия роуминга", "support#faq-category-12"),
+        ):
+            with self.subTest(prompt=prompt):
+                response = await self.client.post("/chat", headers=headers, json={"message": prompt})
+                response.raise_for_status()
+                events = decode_events(response)
+                self.assertEqual([event["type"] for event in events], ["status", "message"])
+                self.assertIn(expected, events[1]["text"])
+                self.assertIn(source, events[1]["text"])
+                if "Сколько" in prompt:
+                    self.assertIn("подтвердить нельзя", events[1]["text"])
+
+    async def test_chat_uses_hotspot_facts_and_switches_to_incoming_calls(self):
+        self.app.state.stand.knowledge = KnowledgeExtension()
+        self.kb_results = []
+        self.expected_kb_q = "Как я могу настроить телефон в качестве модема?"
+        headers = await login(self.client, "9000000001")
+
+        async def answer(prompt):
+            response = await self.client.post("/chat", headers=headers, json={"message": prompt})
+            response.raise_for_status()
+            events = decode_events(response)
+            self.assertEqual([event["type"] for event in events], ["status", "message"])
+            return events[1]["text"]
+
+        self.assertIn("Режим модема", await answer("Можно выйти в интернет на компьютере через мой смартфон?"))
+        self.assertIn("уже подключено", await answer("Компьютер подключен к точке доступа, но интернета нет"))
+        result = await answer("На телефоне интернет работает")
+        self.assertIn("На телефоне мобильный интернет работает", result)
+        self.assertIn("подключено к точке доступа", result)
+        self.assertIn("забудьте эту сеть", result)
+        self.assertIn("входящие звонки", await answer("До меня не могут дозвониться"))
+
+        headers = await login(self.client, "9000000004")
+        self.assertIn("звонки", await answer("Связь у меня не работает"))
+        self.assertEqual(self.app.state.metrics[-1]["calls"], [])
+        self.assertIn("не могут дозвониться", await answer("Интернет снова работает"))
+        result = await answer("Входящие вызовы не проходят")
+        self.assertIn("входящие звонки", result)
+        self.assertIn("с разных номеров", result)
+        self.assertNotIn("APN", result)
+        self.assertEqual(self.app.state.metrics[-1]["reads"], ["profile"])
+
+    def test_hotspot_uses_phone_browsing_as_evidence_only_when_it_works(self):
+        context = ("режим модема", HotspotFacts(connected_without_access=True), "")
+        route, facts = support_update("Страницы на смартфоне загружаются через мобильные данные", *context)
+        self.assertEqual(route, "hotspot_support")
+        self.assertTrue(facts.phone_online)
+        self.assertIsNone(support_update("Страницы через мобильные данные на смартфоне не загружаются", *context)[0])
+
     async def test_site_topic_not_in_original_router_and_region_boundary(self):
         self.app.state.stand.knowledge = KnowledgeExtension()
         self.expected_kb_q = "Как зарегистрироваться в Личном кабинете"
@@ -584,6 +773,7 @@ class OfficialStandTests(unittest.IsolatedAsyncioTestCase):
         result = self.app.state.stand.knowledge.search(query, "свердловская область", precise=True)
         self.assertEqual(result["title"], self.expected_kb_q)
         self.assertEqual(result["related"][0]["title"], "Как пользоваться интернетом в роуминге?")
-        self.assertEqual(result["related"][0]["text"], "")
+        self.assertIn("Интернетом в роуминге", result["related"][0]["text"])
+        self.assertLessEqual(len(result["related"][0]["text"]), 800)
         simple = self.app.state.stand.knowledge.search("Как раздать вайфай?", "свердловская область", precise=True)
         self.assertNotIn("related", simple)

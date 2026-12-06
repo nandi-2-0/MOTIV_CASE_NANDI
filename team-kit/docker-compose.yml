@@ -8,7 +8,7 @@ services:
     volumes:
       - motiv_appeals_pg:/var/lib/postgresql/data
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${MOTIV_DB_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U motiv -d motiv"]
       interval: 5s
@@ -25,7 +25,7 @@ services:
         REACT_APP_CLIENT_ID: demo
         REACT_APP_CLIENT_SECRET: demo
     ports:
-      - "127.0.0.1:3000:80"
+      - "127.0.0.1:${MOTIV_WEB_PORT:-3000}:80"
     depends_on:
       agent:
         condition: service_healthy
@@ -37,10 +37,14 @@ services:
     environment:
       MOTIV_DEMO: "1"
       MOTIV_MODEL_MODE: ${MOTIV_MODEL_MODE:-cascade}
+      MOTIV_CHAT_TRACE: ${MOTIV_CHAT_TRACE:-0}
+      MOTIV_EVALUATION: ${MOTIV_EVALUATION:-0}
+      MOTIV_BUILD_SHA: ${MOTIV_BUILD_SHA:-}
+      MOTIV_DIAGNOSTICS_TOKEN: ${MOTIV_DIAGNOSTICS_TOKEN:-}
       MOTIV_DATABASE_URL: postgresql://motiv:motiv@db:5432/motiv
     ports:
       # 8000 на хосте занят другим проектом — локально слушаем 8001
-      - "127.0.0.1:8001:8000"
+      - "127.0.0.1:${MOTIV_AGENT_PORT:-8001}:8000"
     depends_on:
       db:
         condition: service_healthy

@@ -107,3 +107,30 @@ test('payment links keep official credentials on the official payment page only'
   ]) assert.equal(api.withToken(url, true), null);
   assert.equal(api.withToken(official), null);
 });
+
+test('public support links preserve the approved language and FAQ anchor without credentials', () => {
+  const { api } = load(`https://example.test/?token=${token}`);
+  const android = 'https://support.google.com/android/answer/9059108?hl=ru-RU';
+  const apple = 'https://support.apple.com/ru-ru/111785';
+  const motiv = 'https://motivtelecom.ru/sverdlovsk_oblast/support#faq-category-9';
+  for (const url of [android, apple, motiv]) {
+    assert.equal(api.withToken(url), url);
+    assert.equal(api.withToken(url, true), null);
+  }
+  assert.equal(api.withToken('./guide/cooldown'), 'https://example.test/api/guide/cooldown');
+  for (const url of [
+    android + '&token=private',
+    android + '&hl=ru',
+    android + '#token=private',
+    android.replace('support.google.com', 'support.google.com.example.net'),
+    android.replace('https://', 'https://name:password@'),
+    android.replace('https:', 'http:'),
+    android.replace('/android/answer/9059108', '/android/redirect'),
+    apple + '?token=private',
+    motiv.replace('#faq-category-9', '#token=private'),
+    motiv.replace('/support#', '/pay#'),
+    './guide/cooldown?token=private',
+    './phone',
+    'https://hackathon.motivtelecom.ru/phone#token=upstream-token',
+  ]) assert.equal(api.withToken(url), null, url);
+});

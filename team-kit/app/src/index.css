@@ -416,7 +416,8 @@ button { font-family: inherit; }
 .msg p { margin: 2px 0; }
 .msg .t { display: block; font-size: 11px; margin-top: 5px; color: var(--muted); }
 .msg.out .t { color: #f1d8c6; text-align: right; }
-.msg a { text-decoration: underline; word-break: break-all; }
+.msg a:not(.msg-action-btn), .appeal-bubble-text a { text-decoration: underline; overflow-wrap: anywhere; }
+.msg-actions-row a { overflow-wrap: anywhere; }
 
 .sources { margin-top: 10px; padding-top: 9px; border-top: 1px solid rgba(255,255,255,0.09); display: flex; flex-wrap: wrap; gap: 6px; }
 .source-chip {

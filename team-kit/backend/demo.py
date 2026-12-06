@@ -2,6 +2,7 @@
 
 import re
 import secrets
+from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -14,8 +15,12 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from .billing import Operation, Service, kopecks, parse_profile, rub
+from .conversation import reset_conversation
+from .evaluation_trace import stand_call
 from .fixtures import DEMO_PASSWORD, fixture_profiles
+from .models import ROAMING_SETUP_TOPIC
 from .security import SESSION_TOKEN, security_text
+from .support_continuity import HotspotFacts
 
 
 def local_date():
@@ -32,10 +37,17 @@ class Session:
     expires: float
     previous: tuple[str, ...] = ()
     previous_kb: str = ""
+    roaming_destination: str = ""
+    recent_turns: deque = field(default_factory=lambda: deque(maxlen=3))
+    hotspot_facts: HotspotFacts = field(default_factory=HotspotFacts)
     last_charge_scope: tuple[date | None, int | None] = (None, None)
     last_payment_scope: tuple[date | None, int | None] = (None, None)
+    pending_payment_verification: bool = False
     shown_operations: tuple[Operation, ...] = ()
+    shown_service_ids: tuple[int, ...] = ()
     diagnostic_step: str = ""
+    diagnostic_reason: int | None = None
+    last_handoff_summary: str = ""
     support_facts: dict[str, str] = field(default_factory=dict)
     unresolved_turns: int = 0
     pending_request: str = ""
@@ -105,9 +117,26 @@ class Sessions:
 
 
 class DemoStand(Sessions):
-    def __init__(self):
+    def __init__(self, *, evaluation=False):
         super().__init__()
         self.seed = fixture_profiles(local_date())
+        if evaluation:
+            fixture = deepcopy(self.seed["9000000011"])
+            day = (local_date() - timedelta(days=2)).isoformat()
+            operations = [
+                {"date": day, "title": title, "type": category, "price": amount}
+                for title, category, amount in (
+                    ("Разовый звонок", "call", 187),
+                    ("Пакет сообщений", "sms", 187),
+                    ("Пакет минут", "fee", 369),
+                )
+            ]
+            fixture["billing"]["payment"] = [{"date": day, "sum": 187}]
+            for number, rows in (("9000000014", operations), ("9000000015", operations[::2])):
+                profile = deepcopy(fixture)
+                profile["owner"]["msisdn"] = number
+                profile["detalization"]["operations"] = rows
+                self.seed[number] = profile
         self.profiles = deepcopy(self.seed)
         self.refresh = {}
         self.journal = []
@@ -116,6 +145,7 @@ class DemoStand(Sessions):
         self.tickets = {}
 
     def log(self, method, path, session=None):
+        stand_call(method, path, session.number if session else None)
         self.journal.append({"method": method, "path": path})
         if len(self.journal) > 4096:
             del self.journal[:1024]
@@ -144,24 +174,21 @@ class DemoStand(Sessions):
     def invalidate(self, number):
         for session in self.tokens.values():
             if session.number == number:
-                session.proposals.clear()
+                reset_conversation(session)
                 session.queries.clear()
                 session.sms.clear()
-                session.previous = ()
-                session.previous_kb = ""
-                session.last_charge_scope = (None, None)
-                session.last_payment_scope = (None, None)
-                session.shown_operations = ()
-                session.diagnostic_step = ""
-                session.support_facts.clear()
-                session.unresolved_turns = 0
-                session.pending_request = ""
-                session.revision += 1
 
 
 KB = {
     "настройки apn режим модема": ("Настройки мобильного интернета", "В настройках мобильной сети проверьте, что выбрана SIM Мотива и включена передача данных. Проверьте точку доступа по инструкции оператора и перезапустите соединение."),
     "роуминг": ("Роуминг", "Перед поездкой проверьте доступность роуминга и условия для страны назначения. Тарифы за пределами домашнего региона зависят от страны и тарифа."),
+    ROAMING_SETUP_TOPIC: (
+        "Как пользоваться интернетом в роуминге?",
+        "Включите «Роуминг данных» в настройках мобильной сети для SIM МОТИВ. "
+        "Если телефон запрашивает точку доступа (APN), укажите inet.ycc.ru. "
+        "До включения проверьте условия для страны поездки. "
+        "[Инструкция МОТИВ](https://motivtelecom.ru/sverdlovsk_oblast/support#faq-category-12)",
+    ),
     "белые списки": ("Региональные ограничения", "При региональных ограничениях доступны сервисы из опубликованного списка. Срок восстановления зависит от решения уполномоченных органов."),
 }
 
@@ -238,7 +265,8 @@ def install(app: FastAPI, stand: DemoStand):
         if not session:
             return expired()
         stand.log("GET", "/kb/search", session)
-        article = KB.get(q.casefold().strip())
+        query = q.casefold().strip()
+        article = KB.get(query) or (KB.get("роуминг") if query.startswith("роуминг ") else None)
         return {"results": [{"article_id": q, "title": article[0], "section": "Демо",
                              "text": article[1], "score": 1, "url": ""}] if article and limit > 0 else []}
 
