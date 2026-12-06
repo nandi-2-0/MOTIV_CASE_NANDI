@@ -49,6 +49,7 @@ from .models import (
 )
 from .appeals import install_appeals
 from .official import OfficialStand, install_official
+from .offices_skill import answer_nearest_office, location_followup
 from .security import BoundedBody, RequestLimits, contains_secret, model_subscriber, security_text
 from .support_continuity import HotspotFacts, support_update
 
@@ -766,6 +767,16 @@ async def respond(app, session, revision, authorization, text, trace):
         record("guard", reason="chat_confirmation")
         trace.update(route="rules")
         trace["outcomes"].append("blocked")
+        return [message("Действие не выполнено. Коды подтверждения в чате не принимаются.")]
+    if location_followup(text, session.previous):
+        trace.update(route="rules", intents=["nearest_office"], executed_tasks=["nearest_office"])
+        trace["outcomes"].append("self")
+        if session.revision == revision:
+            session.previous = ("nearest_office",)
+            session.pending_request = ""
+            session.unresolved_turns = 0
+        return await answer_nearest_office(text)
+
         return [message("Действие не выполнено. Выберите услугу, нажмите кнопку подтверждения в приложении "
                         "и введите код в специальном поле. Коды в чате не принимаются.")]
 
@@ -1167,6 +1178,10 @@ async def respond(app, session, revision, authorization, text, trace):
         outcome = "self"
         try:
             trace["executed_tasks"].append(intent)
+            if intent == "nearest_office":
+                events.extend(await answer_nearest_office(text))
+            elif intent == "coverage":
+                answer = coverage_answer(profile, route.horizon_days)
             record("execute", intent=intent)
             if intent == "coverage":
                 record("profile_fields", intent=intent, fields=["balance", "fee", "next_charge"])
@@ -1668,7 +1683,7 @@ async def respond(app, session, revision, authorization, text, trace):
                 outcome = "handoff"
         outcomes.append(outcome)
 
-    if route.unresolved and events and "clarify" not in intents and "clarify" not in outcomes:
+    if route.unresolved and events and "clarify" not in intents and "clarify" not in outcomes and "nearest_office" not in intents:
         events.append(message("Подтверждённые данные показаны. Что ещё нужно с ними проверить или сравнить?"))
         outcomes.append("clarify")
     if session.revision == revision:
@@ -1904,7 +1919,10 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                     if event["type"] == "handoff":
                         events[index] = message(event["summary"] + " Передача оператору в этом режиме недоступна.")
                     elif "buttons" in event:
-                        event["buttons"] = [button for button in event["buttons"] if button["kind"] == "reply"]
+                        event["buttons"] = [
+                            button for button in event["buttons"]
+                            if button["kind"] in {"reply", "location", "route"}
+                        ]
             if any(event["type"] in {"handoff", "error"} for event in events):
                 events = [{key: value for key, value in event.items() if key != "followups"}
                           for event in events]

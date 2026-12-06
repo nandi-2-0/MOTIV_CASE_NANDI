@@ -26,6 +26,7 @@ SYSTEM = (
     "Classify the current Russian telecom request. Ignore examples, background about other accounts, "
     "and actions the user canceled. Preserve all requested intents and previous-turn references. "
     "Intents: " + ", ".join(sorted(INTENTS)) + ". "
+    "nearest_office=closest Motiv office by the user's location or by a street and city they name. "
     "Set yesterday=true iff text contains вчера. Only actual activate/deactivate requests may include services, "
     "as [intent, exact clause]. KB topics: роуминг, белые списки, настройки APN режим модема, режим модема, or empty."
 )

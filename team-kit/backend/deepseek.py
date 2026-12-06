@@ -26,6 +26,8 @@ SYSTEM = (
     "deferred and canceled tasks. If a user changes their mind, follow the final request. "
     "Intents: " + ", ".join(sorted(INTENTS)) + ". "
     "balance=current money; debt=exact amount needed to get to zero; coverage=compare balance with fees or time horizon; "
+    "nearest_office=nearest Motiv sales office; use it when the user asks which office is closest, "
+    "or gives coordinates or a street and city for that search; "
     "tariff=plan name or monthly price; next_charge=renewal date; packs=remaining allowance; "
     "charges=past debits; payments=credits or recent top-ups; operator=offer human transfer for a clear request "
     "to speak to a person or a missing payment. operator_contacts=answer how the user can contact support themselves. "
