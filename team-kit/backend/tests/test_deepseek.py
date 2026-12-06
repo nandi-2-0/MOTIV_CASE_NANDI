@@ -27,6 +27,36 @@ def mocked_response(payload):
 
 
 class DeepSeekTrialTests(unittest.IsolatedAsyncioTestCase):
+    async def test_declined_payment_read_does_not_remove_the_requested_debit_read(self):
+        trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
+            lambda request: mocked_response(classification("charges", "payments"))
+        ))
+        app = create_app(demo=True, trial=trial)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://demo") as client:
+            headers = await login(client, "9000000011")
+            response = await client.post("/chat", headers=headers, json={
+                "message": "Сверьте вчерашние списания. Историю пополнений проверять не нужно.",
+            })
+            events = decode_events(response)
+        self.assertIn("charges", app.state.metrics[-1]["executed_tasks"])
+        self.assertNotIn("payments", app.state.metrics[-1]["executed_tasks"])
+        self.assertTrue(any("списан" in event.get("text", "").lower() for event in events))
+
+    async def test_dedicated_evaluation_budget_stays_capped_across_windows(self):
+        now = 0
+        environment = {"MOTIV_DEMO": "1", "MOTIV_EVALUATION": "1", "MOTIV_DEEPSEEK_CALL_LIMIT": "1",
+                       "MOTIV_DEEPSEEK_CALL_WINDOW": "1"}
+        with patch.dict(os.environ, environment):
+            trial = DeepSeekTrial("synthetic-test-key", clock=lambda: now, transport=httpx.MockTransport(
+                lambda request: mocked_response(classification("balance"))
+            ))
+        self.assertIsNone((await trial.classify("Запрос", ())).error)
+        now = 5
+        blocked = await trial.classify("Запрос", ())
+        self.assertEqual(blocked.error, "call_limit")
+        self.assertTrue(blocked.simulated)
+        self.assertEqual(trial.status()["attempted"], 1)
+
     async def test_optional_chat_trace_records_decisions_without_customer_data(self):
         trial = DeepSeekTrial("synthetic-test-key", transport=httpx.MockTransport(
             lambda request: mocked_response(classification("balance"))

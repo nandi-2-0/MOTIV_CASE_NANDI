@@ -17,7 +17,6 @@ from typing import Annotated
 import httpx
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -31,6 +30,7 @@ from .billing_queries import amount_parameter, debit_query, number_block_request
 from .billing_scenarios import search_billing_scenario
 from .chat_diagnostics import collect_steps, record
 from .demo import DemoStand, install, local_date
+from . import evaluation_trace
 from .deepseek import DeepSeekTrial
 from .gigachat import GigaChatTrial
 from .followups import select_followups, service_clarification_followups
@@ -43,8 +43,9 @@ from .models import (
     diagnostic_retry, direct_profile_route,
     direct_refund_reference, direct_roaming_followup, direct_traffic_offer,
     handoff_grounded, operator_contacts_requested, operator_handoff_preference, payment_history_query, payment_problem, payment_verification_requested, refund_reference,
-    self_service_deactivation_requested,
-    requested_horizon, requested_pack_units, requested_traffic_offer, roaming_followup_question, service_changes_declined,
+    payment_read_declined, self_service_deactivation_requested,
+    requested_horizon, requested_pack_units, requested_traffic_offer, roaming_followup_question, schedule_followup,
+    service_changes_declined,
 )
 from .appeals import install_appeals
 from .official import OfficialStand, install_official
@@ -769,12 +770,15 @@ async def respond(app, session, revision, authorization, text, trace):
                         "и введите код в специальном поле. Коды в чате не принимаются.")]
 
     current_intent_text = normalized(text)
-    if (session.proposals or session.shown_service_ids or set(session.previous) & {"activate", "deactivate"}) and re.fullmatch(
+    if (session.proposals or session.queries or session.shown_service_ids
+        or set(session.previous) & {"activate", "deactivate"}) and re.fullmatch(
         r"(?:(?:пока )?(?:оставим|не надо|отмена)(?: я)?(?: передумал[аи]?)?|(?:я )?передумал[аи]?)",
         current_intent_text,
     ):
         if session.revision == revision:
             session.proposals.clear()
+            session.queries.clear()
+            session.sms.clear()
             session.pending_request = ""
             session.unresolved_turns = 0
         trace.update(route="rules", intents=["service_declined"], executed_tasks=["service_declined"])
@@ -961,6 +965,14 @@ async def respond(app, session, revision, authorization, text, trace):
     if route is None:
         route = direct_roaming_followup(text, session.previous_kb)
         selection = "roaming_followup"
+    if route is None and (date_intent := schedule_followup(current_intent_text, session.previous)):
+        if date_intent == "clarify":
+            record("route_selection", selected=["clarify"], reason="ambiguous_schedule_followup")
+            trace.update(route="rules", intents=["clarify"])
+            trace["outcomes"].append("clarify")
+            return [message("Какую дату проверить — следующее списание по вашему тарифу или дату конкретной операции?")]
+        route = Route((date_intent,), False, "", "rules", (), 0)
+        selection = "tariff_schedule_followup"
     if route is None and re.fullmatch(
         r"(?:а )?(?:сколько (?:еще )?осталось|остаток (?:сейчас )?какой)", normalized(text)
     ):
@@ -1027,6 +1039,9 @@ async def respond(app, session, revision, authorization, text, trace):
         if routing_text != text:
             # Parameter fragments must belong to this turn or the retained request.
             text = routing_text
+    if "payments" in route.intents and payment_read_declined(current_message):
+        route = replace(route, intents=tuple(intent for intent in route.intents if intent != "payments") or ("clarify",))
+        record("route_adjustment", reason="payment_read_declined", selected=list(route.intents))
     record("route_selection", selected=list(route.intents), reason=selection)
     model_selected = route.model_plan is not None
     operator_authorized = "operator" in route.intents and (
@@ -1752,18 +1767,13 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
         raise ValueError("Официальный стенд запускается отдельно от демо и живых моделей")
     if trial is not None and (not demo or router is not None):
         raise ValueError("Живая модель доступна только в отдельном тесте с синтетическими профилями")
-    app = FastAPI(title="Мотив · локальный агент")
+    diagnostics_token = os.getenv("MOTIV_DIAGNOSTICS_TOKEN", "").strip()
+    evaluation = demo and os.getenv("MOTIV_EVALUATION") == "1"
+    if evaluation and not diagnostics_token:
+        raise ValueError("MOTIV_EVALUATION требует отдельный MOTIV_DIAGNOSTICS_TOKEN")
     # Локально фронт и агент на разных портах → нужен CORS. В проде same-origin /api — MOTIV_CORS_ORIGINS=.
     cors_default = "http://localhost:3000,http://127.0.0.1:3000"
     cors_origins = [o.strip() for o in os.getenv("MOTIV_CORS_ORIGINS", cors_default).split(",") if o.strip()]
-    if cors_origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=cors_origins,
-            allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
     @asynccontextmanager
     async def lifespan(app):
         try:
@@ -1775,9 +1785,14 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
 
     app = FastAPI(title="Мотив · локальный агент", docs_url=None, redoc_url=None, openapi_url=None,
                   lifespan=lifespan)
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware, allow_origins=cors_origins, allow_credentials=True,
+            allow_methods=["*"], allow_headers=["*"],
+        )
     app.add_middleware(BoundedBody)
     app.state.limits = RequestLimits()
-    app.state.demo = DemoStand() if demo else None
+    app.state.demo = DemoStand(evaluation=evaluation) if demo else None
     app.state.stand = stand = official if official is not None else app.state.demo
     app.state.router = ModelRouter(mode="strong", strong=trial, timeout=getattr(trial, "turn_timeout", 9)) if trial is not None else (
         router or ModelRouter(mode=model_mode)
@@ -1789,6 +1804,8 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
         app.state.router = ModelRouter(mode="strong", strong=official_model,
                                        timeout=getattr(official_model, "turn_timeout", 9))
     app.state.metrics = deque(maxlen=1024)
+    if evaluation:
+        evaluation_trace.install(app, diagnostics_token, provider=trial, model=model_mode)
     app.state.stand_transport = httpx.ASGITransport(app=app) if stand is not None else None
     # История обращений — только при MOTIV_DATABASE_URL (PostgreSQL + Alembic).
     install_appeals(app)
@@ -1802,14 +1819,13 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
         if stand is None:
             return JSONResponse({"ok": False, "demo": False}, status_code=503)
         result = {"ok": True, "demo": demo}
+        if build_sha := evaluation_trace.revision():
+            result["build_sha"] = build_sha
         if official is not None:
             result["stand"] = "official_read_only" if stand.read_only else "official"
         if getattr(app.state, "appeals", None) is not None:
             result["appeals"] = True
         return result
-
-    diagnostics_token = os.getenv("MOTIV_DIAGNOSTICS_TOKEN", "").strip()
-    build_revision = os.getenv("MOTIV_BUILD_REVISION", "").strip()
 
     @app.get("/internal/status", include_in_schema=False)
     async def diagnostics(authorization: Annotated[str | None, Header()] = None):
@@ -1820,7 +1836,7 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             raise HTTPException(401, "Требуется служебный токен")
         result = {"mode": "demo" if demo else "official_read_only" if stand and stand.read_only else
                   "official" if stand else "unconfigured"}
-        if re.fullmatch(r"[a-f0-9]{40}", build_revision):
+        if build_revision := evaluation_trace.revision():
             result["revision"] = build_revision
         if official_model is not None:
             result["model"] = official_model.status()
@@ -1855,9 +1871,11 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
         if session.number in limits.active_chat:
             limits.reject("chat_in_progress")
         revision = session.revision
+        request_id = secrets.token_hex(16) if evaluation else None
         start = perf_counter()
         trace = {"intents": [], "outcomes": [], "reason": None, "calls": [], "retries": 0, "reads": []}
-        steps = [] if chat_trace else None
+        steps = [] if chat_trace or evaluation else None
+        stand_calls = [] if evaluation else None
 
         def encode(event):
             return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
@@ -1867,7 +1885,7 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             yield encode({"type": "status", "label": "Проверяю запрос…"})
             try:
                 if stand.session(authorization) is session and session.revision == revision:
-                    with collect_steps(steps):
+                    with collect_steps(steps), evaluation_trace.capture(stand_calls, session.number):
                         try:
                             with model_subscriber(session.number):
                                 events = await respond(app, session, revision, authorization, body.message.strip(), trace)
@@ -1907,7 +1925,14 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
             trace["total_ms"] = (perf_counter() - start) * 1000
             trace["decision"] = next((name for name in ("blocked", "handoff", "clarify", "self", "off_topic")
                                       if name in trace["outcomes"]), "clarify")
-            if steps is not None:
+            if evaluation:
+                trace.update(
+                    request_id=request_id, stand_calls=stand_calls,
+                    model_requests=sum(step["stage"] == "provider_request" and step["transport"] == "network"
+                                       for step in steps),
+                    fallback_reasons=[step["reason"] for step in steps if step["stage"] == "model_fallback"],
+                )
+            if chat_trace:
                 trace["diagnostics"] = {
                     "id": secrets.token_hex(8), "steps": steps, "route": trace.get("route", "guard"),
                     "intents": trace["intents"], "decision": trace["decision"], "diagnosis": trace["reason"],
@@ -1944,8 +1969,10 @@ def create_app(*, demo=False, model_mode="cascade", router=None, static_dir=None
                 async for event in response_events():
                     yield event
 
-        return StreamingResponse(stream(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+        if request_id:
+            headers["X-Motiv-Request-ID"] = request_id
+        return StreamingResponse(stream(), media_type="text/event-stream", headers=headers)
 
     @app.post("/chat/proactive")
     async def proactive(authorization: Annotated[str | None, Header()] = None):

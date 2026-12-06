@@ -1,7 +1,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { runAgent } from '../agent';
-import { closeAppeal, getAppeal } from '../stand';
+import { closeAppeal, getAppeal, STAND_URL } from '../stand';
 import ChatScreen from './ChatScreen';
 import AppealDetail from './AppealDetail';
 
@@ -105,7 +105,7 @@ test('the chat opens approved sources and keeps the conversation and action UI i
     ['Инструкция Android', android],
     ['Инструкция iPhone', apple],
     ['FAQ МОТИВ', faq],
-    ['Доступные сервисы', 'http://localhost:8080/guide/allowlist'],
+    ['Доступные сервисы', new URL(STAND_URL + '/guide/allowlist', window.location.origin).href],
   ];
   try {
     await act(async () => root.render(<ChatScreen />));

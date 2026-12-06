@@ -108,9 +108,10 @@ class PrivacyTests(unittest.IsolatedAsyncioTestCase):
         for after_chat in (False, True):
             if after_chat:
                 await self.chat("Сколько у меня кэша?")
-            response = await self.client.get("/health")
+            with patch.dict(os.environ, {"MOTIV_BUILD_SHA": "a" * 40}):
+                response = await self.client.get("/health")
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json(), {"ok": True, "demo": True, "appeals": True})
+            self.assertEqual(response.json(), {"ok": True, "demo": True, "appeals": True, "build_sha": "a" * 40})
             self.assertEqual(response.headers["cache-control"], "no-store")
 
     async def test_diagnostics_require_separate_operator_token(self):

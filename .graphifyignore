@@ -1,0 +1,13 @@
+team-kit/backend/data/
+team-kit/evaluation/results/
+node_modules/
+.venv/
+__pycache__/
+.git/
+build/
+dist/
+graphify-out/
+.secrets/
+.env*
+*.log
+*.dump

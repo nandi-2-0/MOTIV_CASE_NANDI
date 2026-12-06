@@ -96,6 +96,7 @@ class DeepSeekTrial(OfflineStrong):
         self.request_timeout = float(os.getenv("MOTIV_DEEPSEEK_TIMEOUT", 7 if transport else 20))
         self.turn_timeout = float(os.getenv("MOTIV_DEEPSEEK_TURN_TIMEOUT", self.request_timeout + 2))
         self.call_window = float(os.getenv("MOTIV_DEEPSEEK_CALL_WINDOW", 3600))
+        self.fixed_run_budget = os.getenv("MOTIV_DEMO") == "1" and os.getenv("MOTIV_EVALUATION") == "1"
         self.subscriber_limit = int(os.getenv("MOTIV_DEEPSEEK_SUBSCRIBER_CALL_LIMIT", SUBSCRIBER_CALL_LIMIT))
         self.subscriber_window = float(os.getenv("MOTIV_DEEPSEEK_SUBSCRIBER_WINDOW", 300))
         self.retry_invalid = int(os.getenv("MOTIV_DEEPSEEK_RETRY_INVALID", 0 if transport else 1))
@@ -114,6 +115,8 @@ class DeepSeekTrial(OfflineStrong):
         self.subscriber_budget = SubscriberModelBudget(self.subscriber_limit, self.subscriber_window, clock=clock)
 
     def remaining(self):
+        if self.fixed_run_budget:
+            return self.call_limit - self.attempted
         return self.call_limit if self.clock() >= self.window_deadline else self.call_limit - self.window_calls
 
     def status(self):
@@ -191,7 +194,9 @@ class DeepSeekTrial(OfflineStrong):
         try:
             usage = result["usage"]
             input_tokens, output_tokens = usage["prompt_tokens"], usage["completion_tokens"]
-            if not all(type(count) is int and count >= 0 for count in (input_tokens, output_tokens)):
+            cached = usage.get("prompt_cache_hit_tokens")
+            if (not all(type(count) is int and count >= 0 for count in (input_tokens, output_tokens))
+                    or cached is not None and (type(cached) is not int or not 0 <= cached <= input_tokens)):
                 raise ValueError("Invalid usage")
         except (ValueError, KeyError, TypeError):
             return self.failure("invalid_usage")
@@ -202,16 +207,16 @@ class DeepSeekTrial(OfflineStrong):
             finish = choice["finish_reason"]
             answer = choice["message"]["content"]
         except (KeyError, TypeError, IndexError):
-            return self.failure("invalid_response", input_tokens, output_tokens)
+            return self.failure("invalid_response", input_tokens, output_tokens, usage=usage)
         if finish != "stop":
-            return self.failure("incomplete_output", input_tokens, output_tokens)
+            return self.failure("incomplete_output", input_tokens, output_tokens, usage=usage)
         try:
             payload = json.loads(answer)
         except (ValueError, TypeError, RecursionError):
-            return self.failure("invalid_json", input_tokens, output_tokens)
+            return self.failure("invalid_json", input_tokens, output_tokens, usage=usage)
         self.last_error = None
-        return ProviderReply(payload, MODEL, input_tokens, output_tokens)
+        return ProviderReply(payload, MODEL, input_tokens, output_tokens, usage=usage)
 
-    def failure(self, code, input_tokens=0, output_tokens=0, *, skipped=False):
+    def failure(self, code, input_tokens=0, output_tokens=0, *, skipped=False, usage=None):
         self.last_error = code
-        return ProviderReply(None, MODEL, input_tokens, output_tokens, code, simulated=skipped)
+        return ProviderReply(None, MODEL, input_tokens, output_tokens, code, simulated=skipped, usage=usage)

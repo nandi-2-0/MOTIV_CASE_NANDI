@@ -1,0 +1,2 @@
+include:
+  - ./team-kit/docker-compose.yml

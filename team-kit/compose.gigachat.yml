@@ -10,6 +10,8 @@ services:
     ports: !reset []
     environment:
       MOTIV_GIGACHAT_TEST: "1"
+      MOTIV_GIGACHAT_CALL_LIMIT: ${MOTIV_GIGACHAT_CALL_LIMIT:-20}
+      MOTIV_EVAL_SUBSCRIBER_CALL_LIMIT: ${MOTIV_EVAL_SUBSCRIBER_CALL_LIMIT:-20}
       MOTIV_DIAGNOSTICS_TOKEN: ${MOTIV_DIAGNOSTICS_TOKEN:-}
     secrets:
       - gigachat_api_key
