@@ -434,6 +434,26 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
         replay = await self.client.post("/services/confirm", json=outcome, headers=first)
         self.assertGreaterEqual(replay.status_code, 400)
 
+    async def test_cancelling_a_service_revokes_pending_sms_confirmation(self):
+        headers = await login(self.client, "9000000006")
+        before = (await self.client.get("/profile", headers=headers)).json()
+        events = await self.post_chat(headers, "Подключите Мобильный интернет")
+        proposal = next(button for event in events for button in event.get("buttons", [])
+                        if button["kind"] == "service")
+        details = {key: proposal[key] for key in ("service_id", "action", "proposal_id")}
+        check = await self.client.post("/services/check", json=details, headers=headers)
+        check.raise_for_status()
+        sms = await self.client.get("/sms", headers=headers)
+        code = self.simulated_code(sms.json())
+
+        await self.post_chat(headers, "Я передумал")
+
+        rejected = await self.client.post("/services/confirm", headers=headers, json={
+            "query_id": check.json()["query_id"], "verify_code": code,
+        })
+        self.assertEqual(rejected.status_code, 404)
+        self.assertEqual((await self.client.get("/profile", headers=headers)).json(), before)
+
     async def test_top_up_changes_profile_only_after_payment_by_account_holder(self):
         first = await login(self.client, "9000000003")
         second = await login(self.client, "9000000008")

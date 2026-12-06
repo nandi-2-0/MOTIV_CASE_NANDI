@@ -44,7 +44,8 @@ from .models import (
     direct_refund_reference, direct_roaming_followup, direct_traffic_offer,
     handoff_grounded, operator_contacts_requested, operator_handoff_preference, payment_history_query, payment_problem, payment_verification_requested, refund_reference,
     self_service_deactivation_requested,
-    requested_horizon, requested_pack_units, requested_traffic_offer, roaming_followup_question, service_changes_declined,
+    requested_horizon, requested_pack_units, requested_traffic_offer, roaming_followup_question, schedule_followup,
+    service_changes_declined,
 )
 from .appeals import install_appeals
 from .official import OfficialStand, install_official
@@ -769,12 +770,15 @@ async def respond(app, session, revision, authorization, text, trace):
                         "и введите код в специальном поле. Коды в чате не принимаются.")]
 
     current_intent_text = normalized(text)
-    if (session.proposals or session.shown_service_ids or set(session.previous) & {"activate", "deactivate"}) and re.fullmatch(
+    if (session.proposals or session.queries or session.shown_service_ids
+        or set(session.previous) & {"activate", "deactivate"}) and re.fullmatch(
         r"(?:(?:пока )?(?:оставим|не надо|отмена)(?: я)?(?: передумал[аи]?)?|(?:я )?передумал[аи]?)",
         current_intent_text,
     ):
         if session.revision == revision:
             session.proposals.clear()
+            session.queries.clear()
+            session.sms.clear()
             session.pending_request = ""
             session.unresolved_turns = 0
         trace.update(route="rules", intents=["service_declined"], executed_tasks=["service_declined"])
@@ -961,6 +965,14 @@ async def respond(app, session, revision, authorization, text, trace):
     if route is None:
         route = direct_roaming_followup(text, session.previous_kb)
         selection = "roaming_followup"
+    if route is None and (date_intent := schedule_followup(current_intent_text, session.previous)):
+        if date_intent == "clarify":
+            record("route_selection", selected=["clarify"], reason="ambiguous_schedule_followup")
+            trace.update(route="rules", intents=["clarify"])
+            trace["outcomes"].append("clarify")
+            return [message("Какую дату проверить — следующее списание по вашему тарифу или дату конкретной операции?")]
+        route = Route((date_intent,), False, "", "rules", (), 0)
+        selection = "tariff_schedule_followup"
     if route is None and re.fullmatch(
         r"(?:а )?(?:сколько (?:еще )?осталось|остаток (?:сейчас )?какой)", normalized(text)
     ):

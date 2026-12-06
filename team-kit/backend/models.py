@@ -783,16 +783,20 @@ def asks_for_connection_cause(text):
     )
 
 
+def schedule_followup(text: str, previous: tuple[str, ...]) -> str | None:
+    if _has(r"^(?:а\s+)?(?:когда\s+(?:будет\s+)?следующ\w*|следующ\w*\s+когда)(?:\s+тогда)?[?!.]*$", text):
+        return "next_charge" if {"tariff", "next_charge"} & set(previous) and "charges" not in previous else "clarify"
+    return None
+
+
 def _follow_up(text: str, previous: tuple[str, ...]) -> tuple[str, str]:
     if re.fullmatch(r"(?:а\s+)?сколько\s+(?:еще\s+)?осталось[?!.]*", text):
         referents = set(previous) & {"balance", "packs"}
         return (next(iter(referents)), "") if len(referents) == 1 else ("clarify", "")
     if re.fullmatch(r"(?:у меня\s+)?ничего\s+не\s+работает[?!.]*", text):
         return ("diagnose", "") if set(previous) & {"diagnose", "packs"} else ("clarify", "")
-    if _has(r"^(?:а\s+)?(?:когда\s+(?:будет\s+)?следующ\w*|следующ\w*\s+когда)(?:\s+тогда)?[?!.]*$", text):
-        if {"tariff", "next_charge"} & set(previous) and "charges" not in previous:
-            return "next_charge", ""
-        return "clarify", ""
+    if intent := schedule_followup(text, previous):
+        return intent, ""
     if "charges" in previous and re.fullmatch(
         r"(?:ок(?:ей)?[,.]?\s+)?(?:а\s+)?(?:за\s+)?(?:вчера|сегодня)(?:\s+что там)?[?!.]*", text
     ):
