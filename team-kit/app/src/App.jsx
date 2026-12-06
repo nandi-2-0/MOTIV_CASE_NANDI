@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useCallback, useRef, useSyncExternalStore } from 'react';
 import StatusBar from './components/StatusBar';
 import TabBar from './components/TabBar';
 import AccountMenu from './components/AccountMenu';
@@ -6,12 +6,14 @@ import TopUpSheet from './components/TopUpSheet';
 import HomeScreen from './screens/HomeScreen';
 import SupportScreen from './screens/SupportScreen';
 import AppealsScreen, { EMPTY_APPEAL_SEARCH } from './screens/AppealsScreen';
-import OfficesScreen from './screens/OfficesScreen';
 import AppealDetail from './screens/AppealDetail';
 import ChatScreen from './screens/ChatScreen';
 import LoginScreen from './screens/LoginScreen';
 import { getSessionIdentity, subscribeSession, getProfile, getToken, READ_ONLY } from './stand';
 import { proactiveHint } from './agent';
+
+// react-leaflet — ESM; подключаем карту лениво, чтобы Jest/обычный App не тащили его в общий бандл импортов.
+const OfficesScreen = lazy(() => import('./screens/OfficesScreen'));
 
 // Макет приложения Мотива: Главная (данные со стенда), Поддержка, чат с агентом.
 export default function App() {
@@ -153,7 +155,9 @@ export default function App() {
             </>
           )}
           {authed && screen === 'offices' && (
-            <OfficesScreen onBack={() => setScreen('support')} />
+            <Suspense fallback={<div className="appeal-status" role="status">Загружаем карту…</div>}>
+              <OfficesScreen onBack={() => setScreen('support')} />
+            </Suspense>
           )}
           {authed && (screen === 'appeals' || (screen === 'appeal' && !appealId)) && (
             <AppealsScreen
