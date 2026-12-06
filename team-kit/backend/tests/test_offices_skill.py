@@ -40,6 +40,23 @@ class NearestOfficeSkillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Екатеринбург", events[0]["text"])
         self.assertNotIn("около", events[0]["text"])
 
+    async def test_address_in_first_message_geocodes_clean_query(self):
+        seen = []
+
+        async def geocode(query):
+            seen.append(query)
+            return 56.8370, 60.5970
+
+        events = await answer_nearest_office(
+            "Где ближайший офис мотив? Я нахожусь в Екатеринбург по адресу Фонвизина 2",
+            geocode=geocode,
+            now=datetime(2026, 12, 7, 12, 0),
+        )
+        self.assertEqual(seen, ["Фонвизина 2, Екатеринбург"])
+        self.assertIn("салон", events[0]["text"].casefold())
+        self.assertEqual(events[0]["buttons"][0]["kind"], "route")
+        self.assertTrue(events[0]["buttons"][0]["url"].startswith("https://yandex.ru/maps/?rtext="))
+
     async def test_router_keeps_the_office_task(self):
         route = await ModelRouter().route("Какой ближайший ко мне офис?", ())
         self.assertIn("nearest_office", route.intents)

@@ -49,7 +49,7 @@ from .models import (
 )
 from .appeals import install_appeals
 from .official import OfficialStand, install_official
-from .offices_skill import answer_nearest_office, location_followup
+from .offices_skill import answer_nearest_office, location_followup, office_requested
 from .security import BoundedBody, RequestLimits, contains_secret, model_subscriber, security_text
 from .support_continuity import HotspotFacts, support_update
 
@@ -768,7 +768,8 @@ async def respond(app, session, revision, authorization, text, trace):
         trace.update(route="rules")
         trace["outcomes"].append("blocked")
         return [message("Действие не выполнено. Коды подтверждения в чате не принимаются.")]
-    if location_followup(text, session.previous):
+    # Офис: не гоняем через модель — иначе к ответу салона липнет clarify.
+    if office_requested(text) or location_followup(text, session.previous):
         trace.update(route="rules", intents=["nearest_office"], executed_tasks=["nearest_office"])
         trace["outcomes"].append("self")
         if session.revision == revision:
@@ -776,9 +777,6 @@ async def respond(app, session, revision, authorization, text, trace):
             session.pending_request = ""
             session.unresolved_turns = 0
         return await answer_nearest_office(text)
-
-        return [message("Действие не выполнено. Выберите услугу, нажмите кнопку подтверждения в приложении "
-                        "и введите код в специальном поле. Коды в чате не принимаются.")]
 
     current_intent_text = normalized(text)
     if (session.proposals or session.queries or session.shown_service_ids
@@ -1178,11 +1176,10 @@ async def respond(app, session, revision, authorization, text, trace):
         outcome = "self"
         try:
             trace["executed_tasks"].append(intent)
+            record("execute", intent=intent)
             if intent == "nearest_office":
                 events.extend(await answer_nearest_office(text))
-            elif intent == "coverage":
-                answer = coverage_answer(profile, route.horizon_days)
-            record("execute", intent=intent)
+                continue
             if intent == "coverage":
                 record("profile_fields", intent=intent, fields=["balance", "fee", "next_charge"])
                 amount_only = selection == "coverage_followup" and "итогов" in current_intent_text

@@ -467,9 +467,18 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
           if (m.steps) return null;
           const isUser = m.role === 'user';
           const actions = (m.buttons || []).flatMap((button) => {
-            if (button.kind !== 'link') return [button];
-            const href = withToken(button.url);
-            return href ? [{ ...button, href }] : [];
+            if (button.kind === 'link') {
+              const href = withToken(button.url);
+              return href ? [{ ...button, href }] : [];
+            }
+            if (
+              button.kind === 'route'
+              && typeof button.url === 'string'
+              && button.url.startsWith('https://yandex.ru/maps/?')
+            ) {
+              return [{ ...button, href: button.url }];
+            }
+            return [button];
           });
           return (
             <React.Fragment key={m.id}>
@@ -486,19 +495,16 @@ export default function ChatScreen({ seed, onConsumeSeed, resumeAppeal, onConsum
                 ) : <MessageText text={m.text} />}
                 {actions.length > 0 && (
                   <div className="msg-actions-row">
-                    {m.buttons.map((b, i) => (
-                      <button key={i} className={'msg-action-btn' + (i > 0 ? ' secondary' : '')}
-                        disabled={(busy || handoffPending) && b.kind !== 'link' && b.kind !== 'route'} onClick={() => onButton(b)}>
-                        {b.label}
-                      </button>
-                    ))}
                     {actions.map((b, i) => {
                       const className = 'msg-action-btn' + (i > 0 ? ' secondary' : '');
-                      return b.kind === 'link' ? (
-                        <a key={i} className={className} href={b.href} target="_blank" rel="noopener noreferrer">
-                          {b.label}
-                        </a>
-                      ) : (
+                      if ((b.kind === 'link' || b.kind === 'route') && b.href) {
+                        return (
+                          <a key={i} className={className} href={b.href} target="_blank" rel="noopener noreferrer">
+                            {b.label}
+                          </a>
+                        );
+                      }
+                      return (
                         <button key={i} className={className} disabled={busy || handoffPending} onClick={() => onButton(b)}>
                           {b.label}
                         </button>

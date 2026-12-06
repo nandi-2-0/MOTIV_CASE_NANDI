@@ -404,7 +404,18 @@ button { font-family: inherit; }
 .conv-status.offline { color: var(--muted2); }
 .conv-clear { background: none; border: none; color: var(--muted2); cursor: pointer; font-size: 12px; padding: 4px; }
 
-.chat-body { display: flex; flex-direction: column; min-height: 0; padding: 14px 14px 6px; background: var(--bg); }
+.chat-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 14px 14px 6px;
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(circle at 85% 15%, rgba(243, 112, 33, 0.11) 0%, transparent 45%),
+    radial-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+  background-size: 100% 100%, 22px 22px;
+  background-repeat: no-repeat, repeat;
+}
 .chat-body > * { flex-shrink: 0; }
 
 .msg {
@@ -625,7 +636,7 @@ button { font-family: inherit; }
 }
 .appeal-empty-tt { font-size: 17px; font-weight: 700; color: #fff; }
 .appeal-empty-sub { font-size: 13px; max-width: 240px; line-height: 1.4; }
-.appeal-filters { display: grid; gap: 8px; padding: 0 16px 14px; }
+.appeal-filters { display: grid; gap: 12px; padding: 0 16px 12px; }
 .appeal-search {
   display: flex; align-items: center; gap: 10px; min-height: 46px; padding-left: 12px;
   background: var(--card); border: 1px solid var(--line); border-radius: 12px;
@@ -644,14 +655,38 @@ button { font-family: inherit; }
   flex: 0 0 44px; height: 44px; display: grid; place-items: center;
   border: 0; border-radius: 10px; background: transparent; color: var(--muted); cursor: pointer;
 }
-.appeal-status-filter { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 14px; }
-.appeal-status-filter span { position: relative; min-width: 0; }
-.appeal-status-filter select {
-  max-width: 100%; min-height: 44px; padding: 0 34px 0 12px; appearance: none;
-  border: 1px solid var(--line); border-radius: 10px; color: var(--text);
-  background: var(--card); color-scheme: dark; font: inherit; font-size: 16px; cursor: pointer;
+.appeal-status-filter {
+  display: flex; align-items: center; gap: 10px;
+  color: var(--muted); font-size: 13px;
 }
-.appeal-status-filter svg { position: absolute; right: 12px; top: 14px; pointer-events: none; }
+.appeal-status-filter span {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+.appeal-status-filter select {
+  width: auto;
+  max-width: min(100%, 200px);
+  min-height: 40px;
+  padding: 0 34px 0 12px;
+  appearance: none;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--card);
+  color-scheme: dark;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.2;
+  cursor: pointer;
+  field-sizing: content;
+}
+.appeal-status-filter select:focus { outline: none; border-color: var(--orange); }
+.appeal-status-filter svg {
+  position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+  pointer-events: none; color: var(--muted);
+}
 .appeal-search button:focus-visible, .appeal-status-filter select:focus-visible {
   outline: 2px solid var(--orange); outline-offset: -2px;
 }

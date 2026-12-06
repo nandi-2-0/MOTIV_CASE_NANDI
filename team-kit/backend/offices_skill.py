@@ -10,8 +10,12 @@ from pathlib import Path
 _OFFICES = json.loads((Path(__file__).parent / "data" / "offices.json").read_text(encoding="utf-8"))
 _COORDINATES = re.compile(r"(?<!\d)([4-7]\d\.\d{2,})\s*[, ]\s*([3-9]\d\.\d{2,})(?!\d)")
 _ADDRESS_WORD = re.compile(
-    r"\b(?:ул(?:иц\w*)?|проспект\w*|пр-кт|переул\w*|шоссе|площад\w*|дом\w*|город\w*|нахожус\w*|я на)\b",
+    r"\b(?:ул(?:иц\w*)?|проспект\w*|пр-кт|переул\w*|шоссе|площад\w*|дом\w*|город\w*|"
+    r"нахожус\w*|я на|адрес\w*|по\s+адресу)\b",
     re.IGNORECASE,
+)
+_OFFICE_QUESTION = re.compile(
+    r"(?i)где\s+ближайш\w*\s+(?:\w+\s+){0,4}(?:офис\w*|салон\w*)\s*(?:мотив\w*)?\s*[?!.]?\s*",
 )
 _OTHER_TASK = re.compile(
     r"\b(?:баланс\w*|тариф\w*|интернет\w*|списан\w*|оператор\w*|абонент\w*|пакет\w*)\b",
@@ -163,6 +167,42 @@ def _describe(office, origin, now):
     return text, route
 
 
+def _geocode_query(text: str) -> str | None:
+    """Достаёт адрес для геокодера из фразы целиком (не весь вопрос про офис)."""
+    city = _known_city(text)
+    match = re.search(r"по\s+адресу\s+([^?!.]+)", text, re.IGNORECASE)
+    if match:
+        street = re.sub(r"(?i)\b(?:пожалуйста|спасибо)\b", "", match.group(1)).strip(" ,.;")
+        if not street:
+            return None
+        if city:
+            city_key = city.casefold().replace("ё", "е")
+            if city_key not in street.casefold().replace("ё", "е"):
+                return f"{street}, {city}"
+        return street
+
+    match = re.search(r"нахожус\w*\s+(?:в\s+)?([^?!.]+)", text, re.IGNORECASE)
+    if match:
+        place = re.sub(r"(?i)^в\s+", "", match.group(1).strip(" ,.;"))
+        place = re.sub(r"(?i)по\s+адресу\s+", "", place).strip(" ,.;")
+        if place:
+            return place
+
+    if not (city or _ADDRESS_WORD.search(text)):
+        return None
+    cleaned = _OFFICE_QUESTION.sub("", text)
+    cleaned = re.sub(r"(?i)я\s+нахожус\w*\s+(?:в\s+)?", "", cleaned)
+    cleaned = re.sub(r"(?i)по\s+адресу\s+", "", cleaned)
+    cleaned = cleaned.strip(" ?!.,;")
+    if not cleaned:
+        return None
+    if city:
+        city_key = city.casefold().replace("ё", "е")
+        if city_key not in cleaned.casefold().replace("ё", "е"):
+            return f"{cleaned}, {city}"
+    return cleaned
+
+
 async def _geocode(query: str):
     import httpx
 
@@ -185,12 +225,8 @@ async def _geocode(query: str):
 async def answer_nearest_office(text: str, *, geocode=_geocode, now=None):
     now = now or datetime.now()
     point = _coordinates(text)
-    if point is None and (_ADDRESS_WORD.search(text) or _known_city(text)):
-        city = _known_city(text)
-        query = text.strip()
-        folded = query.casefold().replace("ё", "е")
-        if city and city.casefold().replace("ё", "е") not in folded:
-            query = f"{query}, {city}"
+    query = None if point is not None else _geocode_query(text)
+    if point is None and query:
         point = await geocode(query)
         if point is None:
             point = _local_point(text)
