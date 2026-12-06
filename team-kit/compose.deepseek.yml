@@ -10,6 +10,7 @@ services:
     ports: !reset []
     environment:
       MOTIV_DEEPSEEK_TEST: "1"
+      MOTIV_DEEPSEEK_CALL_LIMIT: ${MOTIV_DEEPSEEK_CALL_LIMIT:-20}
       MOTIV_DIAGNOSTICS_TOKEN: ${MOTIV_DIAGNOSTICS_TOKEN:-}
     secrets:
       - deepseek_api_key

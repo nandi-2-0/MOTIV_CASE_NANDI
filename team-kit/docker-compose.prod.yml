@@ -43,6 +43,7 @@ services:
       dockerfile: backend/Dockerfile
     environment:
       MOTIV_DEMO: "0"
+      MOTIV_BUILD_SHA: ${MOTIV_BUILD_SHA:-}
       MOTIV_OFFICIAL_READ: "0"
       MOTIV_OFFICIAL_FULL: "1"
       MOTIV_OFFICIAL_MODEL: ${MOTIV_OFFICIAL_MODEL:-deepseek}

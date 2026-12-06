@@ -39,6 +39,7 @@ git reset --hard "origin/$REF"
 chmod +x "$APP/deploy/deploy.sh" "$APP/deploy/cron-deploy.sh" 2>/dev/null || true
 
 cd "$APP"
+export MOTIV_BUILD_SHA="$(git rev-parse HEAD)"
 docker compose -f docker-compose.prod.yml up -d --build --remove-orphans
 
 # Postgres + миграции + агент (healthcheck ждёт uvicorn после alembic).
