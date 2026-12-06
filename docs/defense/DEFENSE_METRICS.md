@@ -2,7 +2,7 @@
 
 Источник чисел — генерируемый `defense_metrics.md` из каталога конкретного прогона. Его заголовок фиксирует режим и SHA. Используйте `manifest.json`, чтобы проверить объём выборки, версию evaluator и завершённость. Итог защиты закрепляется артефактом последнего согласованного live/official-прогона.
 
-[Последний offline-прогон](../../team-kit/evaluation/results/offline-final/defense_metrics.md) · [DeepSeek live-smoke](../../team-kit/evaluation/results/live-final/defense_metrics.md).
+[Offline](../../team-kit/evaluation/results/release-offline/defense_metrics.md) · [DeepSeek live](../../team-kit/evaluation/results/release-live/defense_metrics.md) · [Сопоставимое offline-сравнение](../../team-kit/evaluation/results/compare-release-offline.json).
 
 | Что огласить | Откуда взять |
 |---|---|
