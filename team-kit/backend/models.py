@@ -16,6 +16,7 @@ INTENTS = frozenset({
     "balance", "coverage", "tariff", "packs", "next_charge", "charges", "payments", "diagnose",
     "activate", "deactivate", "refund", "operator", "kb", "clarify", "off_topic",
     "service_price", "service_options", "debt", "connection_blockers", "number_block",
+    "nearest_office",
 })
 ACTION_INTENTS = {"activate", "deactivate"}
 READ_PARAMETERS = {
@@ -553,6 +554,10 @@ def _known_intents(segment: str, previous: tuple[str, ...]) -> list[str]:
         labels.append("operator")
     if _has(_OFF_TOPIC, segment):
         labels.append("off_topic")
+    if _has(r"\b(?:офис\w*|салон\w*)\b", segment) and _has(
+        r"ближайш\w*|поблизости|рядом|ближе|\bко мне\b|где\s+(?:находит\w*|есть|можно)|адрес", segment
+    ):
+        labels.append("nearest_office")
     labels.extend(action_labels)
     return labels
 
@@ -975,6 +980,12 @@ class ModelRouter:
         if coverage:
             intents = [intent for intent in intents if intent not in {"balance", "next_charge", "tariff", "clarify"}]
             intents.append("coverage")
+        if _has(r"\b(?:офис\w*|салон\w*)\b", normalized) and _has(
+            r"ближайш\w*|поблизости|рядом|ближе|\bко мне\b|где\s+(?:находит\w*|есть|можно)|адрес", normalized
+        ):
+            intents = [intent for intent in intents if intent not in {"clarify", "kb", "off_topic"}]
+            if "nearest_office" not in intents:
+                intents.append("nearest_office")
         diagnostic_status = _diagnostic_status(normalized)
         if "diagnose" in intents and diagnostic_status is False:
             intents.remove("diagnose")
