@@ -431,6 +431,31 @@ class ChatContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("999,99", json.dumps(events, ensure_ascii=False))
                     self.assertTrue(any(call.get("error") for call in app.state.metrics[-1]["calls"]))
 
+    async def test_failed_fee_topup_uses_diagnostic_amount_in_followups(self):
+        headers = await login(self.client, "9000000003")
+        for prompt in ("Если внесу всю абонплату, это лишнее?", "Назовите только итоговую сумму"):
+            events = await self.post_chat(headers, prompt)
+            answer = " ".join(event.get("text", "") for event in events)
+            self.assertIn("193,02 ₽", answer)
+            self.assertNotIn("193,01 ₽", answer)
+
+    async def test_followup_about_specific_diagnosed_service_keeps_its_identity(self):
+        headers = await login(self.client, "9000000006")
+        events = await self.post_chat(headers, "Почему не работает мобильный интернет?")
+        offers = [button for event in events for button in event.get("buttons", ()) if button["kind"] == "service"]
+        self.assertEqual([button["service_id"] for button in offers], [1244])
+
+        events = await self.post_chat(headers, "Саму услугу подключить платно?")
+        answer = " ".join(event.get("text", "") for event in events)
+        self.assertIn("«Мобильный интернет»", answer)
+        self.assertNotIn("«Доступный интернет»", answer)
+        self.assertFalse(any(event.get("buttons") for event in events))
+
+        events = await self.post_chat(headers, "Тогда хочу подключить эту услугу")
+        offers = [button for event in events for button in event.get("buttons", ()) if button["kind"] == "service"]
+        self.assertEqual([button["service_id"] for button in offers], [1244])
+        self.assertFalse(any(row["path"].startswith("/services/") for row in self.app.state.demo.journal))
+
     async def test_malformed_synthesis_keeps_all_verified_charge_facts(self):
         from backend.models import OfflineStrong
 

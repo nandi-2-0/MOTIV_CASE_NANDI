@@ -24,7 +24,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from .billing import EXTRA_DATA, Diagnosis, IncompleteBilling, connection_signals, diagnose, parse_profile, rub
+from .billing import (
+    EXTRA_DATA, MOBILE_DATA, RESTRICTED_DATA, Diagnosis, IncompleteBilling, connection_signals, diagnose, parse_profile, rub,
+)
 from .billing_queries import amount_parameter, debit_query, number_block_requested, refund_requested
 from .billing_scenarios import search_billing_scenario
 from .chat_diagnostics import collect_steps, record
@@ -751,6 +753,14 @@ async def respond(app, session, revision, authorization, text, trace):
         trace.update(route="rules", intents=["service_declined"], executed_tasks=["service_declined"])
         trace["outcomes"].append("self")
         return [message("Предложение отменено. Услуги остались без изменений.")]
+    if session.shown_operations and re.fullmatch(
+        r"(?:а )?если (?:все таки )?оспорить (?:одну )?(?:из )?(?:этих )?(?:\w+ )?(?:операци\w*|списани\w*)",
+        current_intent_text,
+    ):
+        trace.update(route="rules", intents=["refund_help"], executed_tasks=["refund_help"])
+        trace["outcomes"].append("self")
+        return [message("Чтобы оспорить списание, назовите номер строки из детализации либо дату и сумму. "
+                        "Отключение услуги не возвращает деньги за уже проведённое списание.")]
     if session.last_handoff_summary and re.fullmatch(
         r"(?:а )?что (?:ты )?переда\w* (?:оператору|сотруднику|в поддержку)", current_intent_text,
     ):
@@ -788,11 +798,21 @@ async def respond(app, session, revision, authorization, text, trace):
         trace["outcomes"].append("self")
         return [message("Проверка SIM нужна для снятия ограничения. Пополнение счёта или покупка пакета "
                         "не снимают охлаждение. Сама проверка не начисляет гигабайты.")]
+    if session.diagnostic_reason == 8 and re.fullmatch(
+        r"(?:вы )?(?:видите|знаете|нашли) (?:реальную |точную )?причину или (?:только )?проверили (?:счет|баланс|профиль)",
+        current_intent_text,
+    ):
+        trace.update(route="rules", intents=["diagnostic_explanation"], executed_tasks=["diagnostic_explanation"])
+        trace["outcomes"].append("self")
+        return [message("Проверили профиль номера, в нём нет подтверждённых ограничений. "
+                        "Причину сбоя в конкретном месте по этим данным установить нельзя. "
+                        "Если настройка точки доступа верная, уточните у поддержки, есть ли проблема с сетью в этом месте.")]
     service_declined = service_changes_declined(text)
     if service_declined and session.revision == revision:
         session.proposals.clear()
     higher_offer = bool(re.search(r"\b(?:дороже|более дорог\w*)\b", current_intent_text))
-    compare_offers = bool(len(session.shown_service_ids) > 1 and re.fullmatch(
+    service_context = bool(set(session.previous) & {"diagnose", "service_price", "service_options", "activate"})
+    compare_offers = bool(service_context and len(session.shown_service_ids) > 1 and re.fullmatch(
         r"(?:а )?(?:како[ей] (?:из них )?(?:дешевле|дороже)|"
         r"(?:сравни\w*|расскажи\w* про) (?:оба предложения|оба варианта|их|эти варианты)(?: простыми словами)?|"
         r"(?:хочу )?(?:два|оба) варианта (?:рядом )?сравнить(?: не подключать)?|"
@@ -838,6 +858,44 @@ async def respond(app, session, revision, authorization, text, trace):
     if route is None and compare_offers:
         route = Route(("service_options",), False, "", "rules", (), 0)
         selection = "shown_service_options"
+    service_reference = None
+    if route is None and session.diagnostic_reason in {6, 7} and re.fullmatch(
+        r"(?:а )?(?:сам(?:у)? (?:доступ|услугу) (?:включить|подключить) (?:бесплатно|платно)|"
+        r"как отключить (?:именно )?(?:ее|услугу) (?:сначала )?(?:покажи\w* )?условия)",
+        current_intent_text,
+    ):
+        service_reference = MOBILE_DATA if session.diagnostic_reason == 6 else RESTRICTED_DATA
+        route = Route(("service_price",), False, "", "rules", (), 0)
+        selection = "diagnosed_service_details"
+    if route is None and service_context and not service_declined and len(session.shown_service_ids) == 1 and re.fullmatch(
+        r"(?:(?:да|хорошо|тогда) )?(?:(?:я )?хочу )?подключи(?:ть|те)? "
+        r"(?:ее|его|этот пакет|эту услугу|то что (?:вы )?нашли)(?: код введу (?:сам|сама))?",
+        current_intent_text,
+    ):
+        service_reference = session.shown_service_ids[0]
+        route = Route(("activate",), False, "", "rules", (), 0)
+        selection = "shown_service_offer"
+    if route is None and "charges" in session.previous and re.fullmatch(
+        r"(?:(?:меня )?интересует |(?:покажи(?:те)?|объясни(?:те)?) )?(?:музыка|мелодия) вместо (?:обычного )?гудка",
+        current_intent_text,
+    ):
+        route = Route(("charges",), False, "", "rules", (), 0,
+                      parameters={"charges": {"target": "мелодия"}})
+        selection = "shown_charge_filter"
+    if (route is None and not service_declined and "charges" in session.previous
+        and len(session.shown_operations) == 1 and session.shown_operations[0].service_id is not None
+        and refund_requested(text, session.previous) is False
+        and re.fullmatch(r"(?:я )?хочу (?:только )?отказаться от (?:нее|этой услуги) "
+                         r"деньги (?:назад|обратно) не (?:прошу|хочу)", current_intent_text)):
+        service_reference = session.shown_operations[0].service_id
+        route = Route(("deactivate",), False, "", "rules", (), 0)
+        selection = "shown_charge_service"
+    if route is None and session.diagnostic_reason is not None and re.fullmatch(
+        r"(?:а )?(?:тариф (?:тут )?виноват или (?:отдельная )?услуга|это тариф или (?:отдельная )?услуга)",
+        current_intent_text,
+    ):
+        route = Route(("diagnose",), False, "", "rules", (), 0)
+        selection = "diagnostic_cause_followup"
     restoration = bool(re.search(r"\b(?:сколько|сумм\w*)\b", current_intent_text)
                        and re.search(r"\b(?:для интернет\w*|чтобы (?:заработал|вернулс\w*) интернет\w*)\b",
                                      current_intent_text)
@@ -854,6 +912,12 @@ async def respond(app, session, revision, authorization, text, trace):
     ):
         route = Route(("diagnose",), False, "", "rules", (), 0)
         selection = "restoration_amount"
+    fee_topup = bool(coverage_requested(text, session.previous) and requested_horizon(text) is None
+                     and re.search(r"\b(?:внес\w*|пополн\w*|запла\w*|оплач\w*)\b", current_intent_text)
+                     and re.search(r"\bабонплат\w*\b", current_intent_text))
+    if route is None and fee_topup and not re.search(r"\b(?:и|заодно|еще)\b", current_intent_text):
+        route = Route(("coverage",), False, "", "rules", (), 0)
+        selection = "fee_topup_amount"
     if route is None and "coverage" in session.previous and coverage_requested(text, session.previous) and re.fullmatch(
         r"(?:а )?(?:учт\w* .{1,40}на счете|.{0,30}итогов(?:ая|ую) сумм[ау])", current_intent_text,
     ):
@@ -1052,8 +1116,21 @@ async def respond(app, session, revision, authorization, text, trace):
             record("execute", intent=intent)
             if intent == "coverage":
                 record("profile_fields", intent=intent, fields=["balance", "fee", "next_charge"])
-                answer = coverage_answer(profile, route.horizon_days,
-                                         amount_only=selection == "coverage_followup" and "итогов" in current_intent_text)
+                amount_only = selection == "coverage_followup" and "итогов" in current_intent_text
+                result = None
+                if selection in {"fee_topup_amount", "coverage_followup"} and profile.charge_status == 3:
+                    try:
+                        result = diagnose(profile)
+                    except IncompleteBilling:
+                        record("coverage_diagnosis", result="incomplete_profile")
+                if result and result.reason == 3 and result.amount > 0:
+                    answer = f"Для повторного списания нужно добавить минимум {rub(result.amount)}."
+                    if not amount_only:
+                        answer += f" Текущий баланс {rub(profile.balance)} уже учтён."
+                        if fee_topup and result.amount < profile.fee:
+                            answer += " Вносить всю абонплату не нужно."
+                else:
+                    answer = coverage_answer(profile, route.horizon_days, amount_only=amount_only)
                 events.append(message(answer))
                 checked_facts[intent] = answer
             elif intent == "refund_declined":
@@ -1115,7 +1192,12 @@ async def respond(app, session, revision, authorization, text, trace):
                     events.append(read_card(profile, intents, units=units))
                 card_sent = True
             elif intent == "diagnose":
-                event, trace["reason"] = diagnostic(stand, session, profile, offer_changes=allow_service_offers)
+                event, trace["reason"] = diagnostic(
+                    stand, session, profile,
+                    offer_changes=allow_service_offers and selection != "diagnostic_cause_followup",
+                )
+                if selection == "diagnostic_cause_followup" and trace["reason"] == 7:
+                    event["text"] = "Причина в отдельной услуге. " + event["text"]
                 if selection == "restoration_amount" and trace["reason"] in {3, 5}:
                     result = diagnose(profile)
                     if trace["reason"] == 5:
@@ -1167,7 +1249,9 @@ async def respond(app, session, revision, authorization, text, trace):
                 facts, buttons, operations = charge_facts(stand, session, profile, exact_day, amount,
                                                           period=period, target=target,
                                                           offer_changes=allow_service_offers and selection != "billing_search"
-                                                          and route.model_plan is None)
+                                                          and route.model_plan is None and selection != "shown_charge_filter")
+                if selection == "shown_charge_filter" and operations:
+                    facts.append("В детализации указано название списания. Оно не подтверждает, какую мелодию слышат при звонке.")
                 if query.occurrences is not None:
                     facts[0] = (f"Проверка повторных списаний на {rub(query.amount)}. "
                                 f"Совпадающих операций в истории: {len(operations)}. "
@@ -1215,10 +1299,14 @@ async def respond(app, session, revision, authorization, text, trace):
                     session.last_payment_scope = (paid_on, amount)
             elif intent == "service_price":
                 target = parameters.get(intent, {}).get("target") or route.service_query or text
-                services = catalog_target(profile, target)
+                services = (catalog_target(profile, target) if service_reference is None
+                            else [service for key, service in profile.services.items() if key == service_reference])
                 if len(services) == 1:
                     service = services[0]
-                    events.append(message(f"«{service.name}» стоит {rub(service.price)}. {service.conditions}".strip()))
+                    detail = f"«{service.name}» стоит {rub(service.price)}. {service.conditions}".strip()
+                    if service_reference == RESTRICTED_DATA:
+                        detail += " Если услуга активна, её можно отключить в разделе «Услуги» после подтверждения."
+                    events.append(message(detail))
                     checked_facts[intent] = f"Стоимость «{service.name}» — {rub(service.price)}."
                 else:
                     events.append(message("Для какой услуги показать стоимость?"))
@@ -1256,6 +1344,12 @@ async def respond(app, session, revision, authorization, text, trace):
                 elif condition_feedback:
                     record("service_action_policy", intent=intent, reason="condition")
                     events.append(message(condition_feedback))
+                elif service_reference is not None:
+                    service = profile.services.get(service_reference)
+                    if service is None or not service.allows(intent):
+                        events.append(message("Выбранная услуга сейчас недоступна для этого действия."))
+                    elif button := service_button(stand, session, profile, service_reference, intent):
+                        events.append(message(f"{button['label']}. {service.conditions}".strip(), [button]))
                 else:
                     queries = [query for verb, query in route.service_queries if verb == intent]
                     for query in queries or [route.service_query or text]:
@@ -1368,6 +1462,11 @@ async def respond(app, session, revision, authorization, text, trace):
                         session.roaming_destination = destination[1]
                     if session.roaming_destination:
                         query = f"роуминг {session.roaming_destination}"
+                    if selection == "roaming_followup":
+                        if re.search(r"\bвходящ\w*\b", current_intent_text):
+                            query += " входящие звонки"
+                        elif re.fullmatch(r"(?:а )?интернет", current_intent_text):
+                            query += " мобильный интернет"
                 if reverse_tethering and ("режим модема" in query or "tethering" in entities(text)):
                     record("kb_answer", source="clarification", topic="reverse_tethering")
                     events.append(message("Вы хотите раздать интернет с компьютера на телефон. Какая система на компьютере?"))
@@ -1426,7 +1525,12 @@ async def respond(app, session, revision, authorization, text, trace):
                         selection == "roaming_followup" or
                         re.search(r"\b(?:сколько|цен\w*|стои\w*|возьмут)\b", normalized(text))
                     ):
-                        answer += " В доступной справке нет подтверждённой стоимости для вашей поездки."
+                        if query.endswith(" входящие звонки"):
+                            answer = "В доступной справке нет подтверждённой стоимости входящих звонков для вашей поездки."
+                        elif query.endswith(" мобильный интернет"):
+                            answer = "В доступной справке нет подтверждённой стоимости мобильного интернета для вашей поездки."
+                        else:
+                            answer += " В доступной справке нет подтверждённой стоимости для вашей поездки."
                     events.append(message(answer))
                 else:
                     if operator_preference is False:
@@ -1512,7 +1616,8 @@ async def respond(app, session, revision, authorization, text, trace):
     if session.revision == revision and any(intent not in {"clarify", "off_topic"} for intent in intents):
         session.support_facts.update(checked_facts)
         session.last_handoff_summary = handoffs[-1]["summary"] if handoffs else ""
-        session.diagnostic_reason = trace["reason"]
+        if trace["reason"] is not None or selection not in {"diagnosed_service_details", "shown_service_offer"}:
+            session.diagnostic_reason = trace["reason"]
         session.previous = tuple(intent for intent in intents if intent not in {"clarify", "off_topic"})
         session.previous_kb = "режим модема" if support_intent == "hotspot_support" else route.kb_query if "kb" in intents else ""
         if session.previous_kb != "роуминг":
